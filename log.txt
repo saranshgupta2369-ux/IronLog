@@ -1,0 +1,38 @@
+IronLog Refactor & Feature Upgrade Log
+Date: 2026-12-15
+
+1. Architecture & Code Organization
+- Split the monolithic 127-line `www/index.html` into three modular files:
+  - `www/index.html`: Clean semantic shell linking `styles.css` and `app.js` (deferred).
+  - `www/styles.css`: Tactile athletic dark/light theme variables (`#0d0f12` background, `#16191f` cards, `#d4f238` volt lime accent, `rgba(255,255,255,0.07)` hairline borders, tabular numerals).
+  - `www/app.js`: Readable, unminified ES6+ application logic with preserved IndexedDB schema (`ironlog` DB, store `k`, key `s`) and backward-compatible state migration.
+- Preserved scroll position on re-renders and avoided full DOM re-renders on inline set/note input events.
+
+2. Core Features & UX Implemented
+- Workout History & Calendar (`History` tab):
+  - Added monthly calendar grid highlighting logged workout days.
+  - Added consistency stat pills: Total Workouts, Weekly Streak, and This Month.
+  - Added "Edit Day" action to open any past date in the Workout tab, plus a date picker in the Workout tab.
+- Unit Toggle (`kg` / `lbs`):
+  - Added `kg` / `lbs` toggle in Settings. Weights remain stored in `kg` internally for data consistency and are converted for display/charts.
+- Exercise & Split Management (`Splits` tab):
+  - Added full CRUD for Exercises (Add, Edit, Delete).
+  - Added full CRUD for Splits (Add, Edit days and exercises, Delete).
+- Enhanced Set Logging (`Workout` tab):
+  - Replaced row-based set list with a compact inline table (`Set | Prev | kg/lbs | Reps | Type | ✓ | ×`).
+  - Added set types (`W` working, `WU` warmup, `D` dropset, `F` failure) cycled via tap.
+  - Added per-exercise workout notes input.
+- Rest Timer:
+  - Upgraded to a floating pill with live progress bar, `-15s`, `Pause/Resume`, `+30s`, and `Skip` controls.
+  - Added configurable default rest duration (`60s`, `90s`, `120s`, `180s`) in Settings.
+  - Added Web Audio API completion chime alongside `navigator.vibrate`.
+- PR Detection:
+  - Expanded PR checks to detect Max Weight PRs, Rep PRs (at same or higher weight), and Estimated 1RM PRs (Epley formula).
+- Backup Safety & CSV Export (`Settings` tab):
+  - Added `confirm()` prompt before importing a JSON backup to prevent accidental data loss.
+  - Added CSV export (`exportCSV`) alongside JSON backup export.
+
+3. Modern UI Upgrades
+- Replaced `<select>` split-day dropdown with horizontal scrollable pill selectors.
+- Added 1.8px stroke SVG icons to the 5-tab bottom navigation bar (`Workout`, `History`, `Splits`, `Progress`, `Settings`).
+- Upgraded Progress SVG chart with dashed horizontal gridlines, tinted area gradient fill, and summary stat pills (`Best`, `Latest`, `Change`).

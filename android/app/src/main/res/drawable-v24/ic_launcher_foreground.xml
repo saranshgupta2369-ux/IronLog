@@ -1,0 +1,24 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer weight plates -->
+    <path
+        android:fillColor="#D4F238"
+        android:pathData="M24,38h6c1.66,0 3,1.34 3,3v26c0,1.66 -1.34,3 -3,3h-6c-1.66,0 -3,-1.34 -3,-3V41C21,39.34 22.34,38 24,38z" />
+    <path
+        android:fillColor="#D4F238"
+        android:pathData="M78,38h6c1.66,0 3,1.34 3,3v26c0,1.66 -1.34,3 -3,3h-6c-1.66,0 -3,-1.34 -3,-3V41C75,39.34 76.34,38 78,38z" />
+    <!-- Inner weight plates -->
+    <path
+        android:fillColor="#D4F238"
+        android:pathData="M35,32h5c1.66,0 3,1.34 3,3v38c0,1.66 -1.34,3 -3,3h-5c-1.66,0 -3,-1.34 -3,-3V35C32,33.34 33.34,32 35,32z" />
+    <path
+        android:fillColor="#D4F238"
+        android:pathData="M68,32h5c1.66,0 3,1.34 3,3v38c0,1.66 -1.34,3 -3,3h-5c-1.66,0 -3,-1.34 -3,-3V35C65,33.34 66.34,32 68,32z" />
+    <!-- Center barbell shaft -->
+    <path
+        android:fillColor="#F3F5F8"
+        android:pathData="M43,51h22v6H43z" />
+</vector>
