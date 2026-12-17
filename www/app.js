@@ -122,6 +122,9 @@ const ui = {
   scope: 'ALL',
   period: 'w',
   metric: 'v',
+  chartMode: 'pct', // pct | 1rm | top
+  hiddenChartEx: {},
+  chartTooltip: null, // { group, ex, date }
   progressSub: 'charts', // charts | prs | muscle | body
   muscleWeek: weekStart(today()),
   excludeWarmups: true,
@@ -919,40 +922,6 @@ function viewSplits() {
   `;
 }
 
-function buildSeries() {
-  const sc = ui.scope;
-  const filtered = state.logs.filter((l) => {
-    if (sc.startsWith('m:')) return getMuscle(l.ex) === sc.slice(2);
-    if (sc.startsWith('e:')) return l.ex === sc.slice(2);
-    return true;
-  });
-
-  const isDeadlift = sc === 'm:Deadlift' || sc === 'e:Deadlift';
-  const met = isDeadlift ? '1' : sc === 'ALL' ? 'v' : ui.metric;
-  const grouped = {};
-
-  filtered.forEach((l) => {
-    const key = ui.period === 'w' ? weekStart(l.d) : l.d.slice(0, 7);
-    l.sets.forEach((s) => {
-      if (ui.excludeWarmups && (s.type || 'working') === 'warmup') return;
-      const wDisp = toDisplayWeight(s.w);
-      if (met === 'v') {
-        grouped[key] = (grouped[key] || 0) + s.r * wDisp;
-      } else {
-        const val = met === 't' ? wDisp : wDisp * (1 + s.r / 30);
-        grouped[key] = Math.max(grouped[key] || 0, val);
-      }
-    });
-  });
-
-  const pts = Object.keys(grouped)
-    .sort()
-    .slice(-12)
-    .map((k) => [k, Math.round(grouped[k] * 10) / 10]);
-
-  return { met, isDeadlift, pts };
-}
-
 function renderSvgChart(pts, unit) {
   const W = 320, H = 170, pad = 28;
   const vals = pts.map((p) => p[1]);
@@ -987,35 +956,203 @@ function renderSvgChart(pts, unit) {
         <polygon fill="url(#areaGrad)" points="${areaPts}"/>
         <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" points="${linePts}"/>
         ${pts.map((p, i) => `<circle cx="${X(i)}" cy="${Y(p[1])}" r="3.5" fill="var(--accent)"/><text x="${X(i)}" y="${Y(p[1]) - 8}" text-anchor="middle">${p[1]}</text>`).join('')}
-        <text x="${pad}" y="${H - 8}">${pts[0][0]}</text>
-        <text x="${W - pad}" y="${H - 8}" text-anchor="end">${pts[pts.length - 1][0]}</text>
+        ${pts.length === 1
+          ? `<text x="${X(0)}" y="${H - 8}" text-anchor="middle">${pts[0][0]}</text>`
+          : `<text x="${pad}" y="${H - 8}">${pts[0][0]}</text><text x="${W - pad}" y="${H - 8}" text-anchor="end">${pts[pts.length - 1][0]}</text>`
+        }
       </svg>
     </div>
   `;
 }
 
-function renderPRWallList() {
-  const q = ui.prSearch.trim().toLowerCase();
-  const prs = getAllTimePRs().filter((p) => !q || p.ex.toLowerCase().includes(q) || getMuscle(p.ex).toLowerCase().includes(q));
+const CHART_MUSCLE_GROUPS = [
+  { name: 'Chest', muscles: ['Chest'] },
+  { name: 'Back', muscles: ['Back', 'Deadlift'] },
+  { name: 'Shoulders', muscles: ['Shoulders'] },
+  { name: 'Legs', muscles: ['Quads', 'Hamstrings', 'Glutes', 'Calves'] },
+  { name: 'Biceps', muscles: ['Biceps'] },
+  { name: 'Triceps', muscles: ['Triceps'] },
+  { name: 'Core', muscles: ['Abs'] }
+];
+const CHART_COLORS = ['#84cc16', '#38bdf8', '#f97316', '#a855f7', '#ec4899', '#14b8a6'];
+
+function buildMuscleGroupData(group, mode) {
+  const byEx = {};
+  state.logs.forEach((l) => {
+    const m = getMuscle(l.ex);
+    if (!group.muscles.includes(m)) return;
+    const working = l.sets.filter((s) => (s.type || 'working') !== 'warmup' && (Number(s.r) || 0) > 0);
+    if (!working.length) return;
+    if (!byEx[l.ex]) byEx[l.ex] = {};
+    const existing = byEx[l.ex][l.d] || [];
+    byEx[l.ex][l.d] = existing.concat(working);
+  });
+
+  const exNames = Object.keys(byEx)
+    .sort((a, b) => Object.keys(byEx[b]).length - Object.keys(byEx[a]).length || a.localeCompare(b))
+    .slice(0, 6);
+
+  if (!exNames.length) return null;
+
+  const series = exNames.map((exName, idx) => {
+    const dates = Object.keys(byEx[exName]).sort();
+    const rawPts = dates.map((d) => {
+      const sets = byEx[exName][d];
+      let topSet = sets[0];
+      let max1RM = 0;
+      sets.forEach((s) => {
+        const wDisp = toDisplayWeight(s.w);
+        const r = Number(s.r) || 0;
+        const est = wDisp * (1 + r / 30);
+        if (est > max1RM) max1RM = est;
+        if ((Number(s.w) || 0) > (Number(topSet.w) || 0) || ((Number(s.w) || 0) === (Number(topSet.w) || 0) && r > (Number(topSet.r) || 0))) {
+          topSet = s;
+        }
+      });
+      return {
+        date: d,
+        topWDisp: toDisplayWeight(topSet.w),
+        topReps: Number(topSet.r) || 0,
+        max1RM: Math.round(max1RM * 10) / 10
+      };
+    });
+
+    const base1RM = rawPts[0]?.max1RM || 0;
+    const pts = rawPts.map((p) => {
+      let val = p.max1RM;
+      if (mode === 'pct') {
+        val = base1RM > 0 ? Math.round(((p.max1RM - base1RM) / base1RM) * 1000) / 10 : 0;
+      } else if (mode === 'top') {
+        val = p.topWDisp;
+      }
+      return { ...p, val };
+    });
+
+    return { ex: exName, color: CHART_COLORS[idx % CHART_COLORS.length], pts };
+  });
+
+  return { name: group.name, series };
+}
+
+function renderMuscleGroupCard(groupData, mode) {
   const u = unitLabel();
-  if (!prs.length) return '<div class="card muted">No PRs recorded yet. Log working sets to track records.</div>';
-  return prs.map((p) => `
-    <div class="card">
+  const visibleSeries = groupData.series.filter((s) => !ui.hiddenChartEx[`${groupData.name}:${s.ex}`]);
+  const dates = [...new Set(visibleSeries.flatMap((s) => s.pts.map((p) => p.date)))].sort();
+
+  const W = 320, H = 180, padL = 38, padR = 14, padT = 16, padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  let chartInner = '<div class="muted" style="padding:28px 0;text-align:center">Tap an exercise pill below to show its line.</div>';
+  let activeTip = null;
+
+  if (visibleSeries.length && dates.length) {
+    const allVals = visibleSeries.flatMap((s) => s.pts.map((p) => p.val));
+    let minV = Math.min(...allVals);
+    let maxV = Math.max(...allVals);
+    if (mode === 'pct') {
+      minV = Math.min(0, minV);
+      maxV = Math.max(0, maxV);
+    }
+    if (minV === maxV) {
+      const pad = mode === 'pct' ? 10 : 5;
+      minV = mode === 'pct' ? minV - pad : Math.max(0, minV - pad);
+      maxV = maxV + pad;
+    } else {
+      const margin = (maxV - minV) * 0.12;
+      minV = mode === 'pct' ? minV - margin : Math.max(0, minV - margin);
+      maxV = maxV + margin;
+    }
+    const span = maxV - minV || 1;
+    const X = (d) => {
+      if (dates.length === 1) return padL + plotW / 2;
+      return padL + (dates.indexOf(d) * plotW) / (dates.length - 1);
+    };
+    const Y = (v) => padT + plotH - ((v - minV) / span) * plotH;
+    const fmtY = (v) => {
+      const n = Math.round(v * 10) / 10;
+      return mode === 'pct' ? `${n > 0 ? '+' : ''}${n}%` : `${n}`;
+    };
+
+    const tipTarget = ui.chartTooltip;
+    if (tipTarget && tipTarget.group === groupData.name) {
+      const sMatch = visibleSeries.find((s) => s.ex === tipTarget.ex);
+      const pMatch = sMatch?.pts.find((p) => p.date === tipTarget.date);
+      if (sMatch && pMatch) activeTip = { ...pMatch, ex: sMatch.ex, color: sMatch.color };
+    }
+
+    const yTicks = [minV, (minV + maxV) / 2, maxV];
+    const zeroY = mode === 'pct' && minV <= 0 && maxV >= 0 ? Y(0) : null;
+
+    chartInner = `
+      <svg viewBox="0 0 ${W} ${H}" width="100%" class="multi-chart-svg">
+        ${yTicks.map((v) => {
+          const y = Y(v);
+          return `
+            <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3"/>
+            <text x="${padL - 5}" y="${y + 3}" text-anchor="end">${fmtY(v)}</text>
+          `;
+        }).join('')}
+        ${zeroY != null ? `<line x1="${padL}" y1="${zeroY}" x2="${W - padR}" y2="${zeroY}" stroke="var(--border-strong)" stroke-width="1"/>` : ''}
+        ${visibleSeries.map((s) => {
+          const linePts = s.pts.map((p) => `${X(p.date)},${Y(p.val)}`).join(' ');
+          return `
+            ${s.pts.length > 1 ? `<polyline fill="none" stroke="${s.color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="${linePts}"/>` : ''}
+            ${s.pts.map((p) => {
+              const cx = X(p.date);
+              const cy = Y(p.val);
+              const isSel = activeTip && activeTip.ex === s.ex && activeTip.date === p.date;
+              return `
+                ${isSel ? `<circle cx="${cx}" cy="${cy}" r="7.5" fill="none" stroke="${s.color}" stroke-width="1.8" opacity="0.7"/>` : ''}
+                <circle cx="${cx}" cy="${cy}" r="4" fill="${s.color}" stroke="var(--surface)" stroke-width="1.4"/>
+                <circle cx="${cx}" cy="${cy}" r="14" fill="transparent" class="chart-dot-hit" data-action="chart-dot" data-group="${esc(groupData.name)}" data-ex="${esc(s.ex)}" data-date="${esc(p.date)}"/>
+              `;
+            }).join('')}
+          `;
+        }).join('')}
+        ${dates.length === 1
+          ? `<text x="${X(dates[0])}" y="${H - 6}" text-anchor="middle">${dates[0].slice(5)}</text>`
+          : `<text x="${padL}" y="${H - 6}" text-anchor="start">${dates[0].slice(5)}</text>
+             <text x="${W - padR}" y="${H - 6}" text-anchor="end">${dates[dates.length - 1].slice(5)}</text>`
+        }
+      </svg>
+    `;
+  }
+
+  return `
+    <div class="card muscle-chart-card">
       <div class="row" style="margin-bottom:6px">
-        <b>${esc(p.ex)}</b>
-        <span class="muted fixed">${esc(getMuscle(p.ex) || 'Custom')}</span>
+        <b style="font-size:15px">${esc(groupData.name)}</b>
+        <span class="muted fixed" style="font-size:12px">${groupData.series.length} exercise${groupData.series.length > 1 ? 's' : ''}</span>
       </div>
-      ${p.kind === 'timed' ? `
-        <div class="num">Best Duration: <b>${p.maxSec}s</b> <span class="muted">(${p.maxSecDate})</span></div>
-      ` : `
-        <div class="pr-grid num">
-          <div><div class="muted" style="font-size:11px">Max Weight</div><b>${p.kind === 'bodyweight' && p.maxW === 0 ? 'BW' : `${p.kind === 'bodyweight' ? 'BW+' : ''}${toDisplayWeight(p.maxW)} ${u}`}</b><div class="muted" style="font-size:11px">${p.maxWDate}</div></div>
-          <div><div class="muted" style="font-size:11px">Best Reps</div><b>${p.maxReps}</b><div class="muted" style="font-size:11px">${p.maxRepsW > 0 ? `@${toDisplayWeight(p.maxRepsW)}${u}` : p.kind === 'bodyweight' ? 'BW' : ''}</div></div>
-          <div><div class="muted" style="font-size:11px">Est. 1RM</div><b>${p.max1RM > 0 ? `${toDisplayWeight(p.max1RM)} ${u}` : '—'}</b><div class="muted" style="font-size:11px">${p.max1RMDate}</div></div>
+      ${activeTip ? `
+        <div class="chart-tooltip">
+          <div class="row" style="margin-bottom:2px">
+            <span style="display:flex;align-items:center;gap:6px">
+              <span class="legend-dot" style="background:${activeTip.color}"></span>
+              <b>${esc(activeTip.ex)}</b>
+            </span>
+            <button class="del-set-btn fixed" data-action="close-chart-tip" aria-label="Close tooltip">×</button>
+          </div>
+          <div class="num muted" style="font-size:12px">
+            ${esc(activeTip.date)} · Top: <b>${activeTip.topWDisp}${u} × ${activeTip.topReps}</b> · Est 1RM: <b>${activeTip.max1RM}${u}</b>${mode === 'pct' ? ` (${activeTip.val > 0 ? '+' : ''}${activeTip.val}%)` : ''}
+          </div>
         </div>
-      `}
+      ` : ''}
+      ${chartInner}
+      <div class="chart-legend">
+        ${groupData.series.map((s) => {
+          const isHidden = Boolean(ui.hiddenChartEx[`${groupData.name}:${s.ex}`]);
+          return `
+            <button class="legend-pill ${isHidden ? 'is-hidden' : ''}" data-action="toggle-chart-ex" data-group="${esc(groupData.name)}" data-ex="${esc(s.ex)}">
+              <span class="legend-dot" style="background:${s.color}"></span>
+              <span>${esc(s.ex)}</span>
+            </button>
+          `;
+        }).join('')}
+      </div>
     </div>
-  `).join('');
+  `;
 }
 
 function viewProgress() {
@@ -1129,40 +1266,23 @@ function viewProgress() {
     `;
   }
 
-  const { met, isDeadlift, pts } = buildSeries();
-  const sc = ui.scope;
+  const mode = ui.chartMode;
   const u = unitLabel();
-  const metLabel = { v: `Total Volume (${u})`, t: `Top Weight (${u})`, 1: `Estimated 1RM (${u})` }[met];
-  const chartHtml = pts.length ? renderSvgChart(pts, u) : '<div class="card muted">No data yet. Log a workout first.</div>';
+  const groupCards = CHART_MUSCLE_GROUPS
+    .map((g) => buildMuscleGroupData(g, mode))
+    .filter(Boolean)
+    .map((gd) => renderMuscleGroupCard(gd, mode))
+    .join('');
 
   return `
     <h2>Progress</h2>
     ${subNav}
-    <select data-change="scope">
-      <option value="ALL">Overall</option>
-      <optgroup label="Muscle Group">
-        ${[...MUSCLES, 'Deadlift'].map((m) => `<option value="m:${m}" ${sc === `m:${m}` ? 'selected' : ''}>${m}</option>`).join('')}
-      </optgroup>
-      <optgroup label="Exercise">
-        ${state.ex.map((e) => `<option value="e:${esc(e.n)}" ${sc === `e:${e.n}` ? 'selected' : ''}>${esc(e.n)}</option>`).join('')}
-      </optgroup>
-    </select>
-
-    <div class="row" style="margin:8px 0">
-      <button class="${ui.period === 'w' ? 'active' : 'ghost'}" data-action="per-w">Weekly</button>
-      <button class="${ui.period === 'm' ? 'active' : 'ghost'}" data-action="per-m">Monthly</button>
-      <button class="${ui.excludeWarmups ? 'active' : 'ghost'} fixed" data-action="toggle-warmups" title="Exclude warmup sets from charts">No WU</button>
+    <div class="pill-bar" style="margin-bottom:10px">
+      <button class="pill ${mode === 'pct' ? 'active' : ''}" data-action="chart-mode" data-mode="pct">% Strength Gain</button>
+      <button class="pill ${mode === '1rm' ? 'active' : ''}" data-action="chart-mode" data-mode="1rm">Est. 1RM (${u})</button>
+      <button class="pill ${mode === 'top' ? 'active' : ''}" data-action="chart-mode" data-mode="top">Top Set (${u})</button>
     </div>
-
-    ${sc === 'ALL' || isDeadlift ? '' : `
-      <div class="row" style="margin-bottom:8px">
-        <button class="${met === 'v' ? 'active' : 'ghost'}" data-action="met-v">Total Volume</button>
-        <button class="${met === 't' ? 'active' : 'ghost'}" data-action="met-t">Top Weight</button>
-        <button class="${met === '1' ? 'active' : 'ghost'}" data-action="met-1">Est. 1RM</button>
-      </div>
-    `}
-    <p class="muted" style="margin-bottom:8px">${metLabel}</p>
-    ${chartHtml}
+    ${groupCards || '<div class="card muted">No working sets logged yet. Log a workout to see muscle group charts.</div>'}
   `;
 }
 
@@ -2029,18 +2149,30 @@ document.addEventListener('click', async (e) => {
     render();
     return;
   }
-  if (action === 'toggle-warmups') {
-    ui.excludeWarmups = !ui.excludeWarmups;
+  if (action === 'chart-mode') {
+    ui.chartMode = btn.dataset.mode;
+    ui.chartTooltip = null;
     render();
     return;
   }
-  if (action === 'per-w' || action === 'per-m') {
-    ui.period = action === 'per-w' ? 'w' : 'm';
+  if (action === 'toggle-chart-ex') {
+    const key = `${btn.dataset.group}:${btn.dataset.ex}`;
+    ui.hiddenChartEx[key] = !ui.hiddenChartEx[key];
+    if (ui.chartTooltip && ui.chartTooltip.group === btn.dataset.group && ui.chartTooltip.ex === btn.dataset.ex) {
+      ui.chartTooltip = null;
+    }
     render();
     return;
   }
-  if (action === 'met-v' || action === 'met-t' || action === 'met-1') {
-    ui.metric = action.split('-')[1];
+  if (action === 'chart-dot') {
+    const nextTip = { group: btn.dataset.group, ex: btn.dataset.ex, date: btn.dataset.date };
+    const same = ui.chartTooltip && ui.chartTooltip.group === nextTip.group && ui.chartTooltip.ex === nextTip.ex && ui.chartTooltip.date === nextTip.date;
+    ui.chartTooltip = same ? null : nextTip;
+    render();
+    return;
+  }
+  if (action === 'close-chart-tip') {
+    ui.chartTooltip = null;
     render();
     return;
   }

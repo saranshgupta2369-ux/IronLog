@@ -852,6 +852,60 @@ svg text {
   color: #0d0f12;
 }
 
+.muscle-chart-card {
+  position: relative;
+}
+
+.multi-chart-svg {
+  display: block;
+  overflow: visible;
+}
+
+.chart-dot-hit {
+  cursor: pointer;
+}
+
+.chart-tooltip {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.legend-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.legend-pill.is-hidden {
+  opacity: 0.42;
+  text-decoration: line-through;
+}
+
+.legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+
 [hidden] {
   display: none !important;
 }
