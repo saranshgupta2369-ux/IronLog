@@ -372,7 +372,7 @@ function updateRestUI() {
     return;
   }
   box.hidden = false;
-  const mins = Math.floor(timer.remaining / 60);
+  const mins = String(Math.floor(timer.remaining / 60)).padStart(2, '0');
   const secs = String(timer.remaining % 60).padStart(2, '0');
   $('#rt-time').textContent = `Rest ${mins}:${secs}`;
   $('#rt-pause-btn').textContent = timer.paused ? 'Resume' : 'Pause';
@@ -447,6 +447,8 @@ function syncSessionTicker() {
 }
 
 // --- PR & Analytics Helpers ---
+const calc1RM = (w, r) => (r === 1 ? w : r > 1 ? w * (1 + r / 30) : 0);
+
 function checkPRs(exName, setObj, excludeLog) {
   if ((setObj.type || 'working') === 'warmup') return null;
   const kind = getExKind(exName);
@@ -468,10 +470,10 @@ function checkPRs(exName, setObj, excludeLog) {
   const reps = Number(setObj.r) || 0;
   if (reps <= 0 || (kind === 'weighted' && weightKg <= 0)) return null;
 
-  const maxW = Math.max(0, ...pastSets.map((s) => s.w));
-  const max1RM = Math.max(0, ...pastSets.map((s) => s.w * (1 + s.r / 30)));
-  const maxRepsAtWeight = Math.max(0, ...pastSets.filter((s) => s.w >= weightKg).map((s) => s.r));
-  const est1RM = weightKg * (1 + reps / 30);
+  const maxW = Math.max(0, ...pastSets.map((s) => Number(s.w) || 0));
+  const max1RM = Math.max(0, ...pastSets.map((s) => calc1RM(Number(s.w) || 0, Number(s.r) || 0)));
+  const maxRepsAtWeight = Math.max(0, ...pastSets.filter((s) => (Number(s.w) || 0) >= weightKg).map((s) => Number(s.r) || 0));
+  const est1RM = calc1RM(weightKg, reps);
 
   if (weightKg > maxW) return `New Weight PR: ${kind === 'bodyweight' ? 'BW+' : ''}${toDisplayWeight(weightKg)} ${unitLabel()}!`;
   if (reps > maxRepsAtWeight && maxRepsAtWeight > 0) {
@@ -488,17 +490,22 @@ function getAllTimePRs() {
     const kind = getExKind(l.ex);
     l.sets.forEach((s) => {
       if ((s.type || 'working') === 'warmup') return;
-      if (!map[l.ex]) {
-        map[l.ex] = { ex: l.ex, kind, maxW: 0, maxWDate: '', maxReps: 0, maxRepsW: 0, maxRepsDate: '', max1RM: 0, max1RMDate: '', maxSec: 0, maxSecDate: '' };
-      }
-      const entry = map[l.ex];
       if (kind === 'timed') {
         const sec = Number(s.sec ?? s.r) || 0;
-        if (sec > entry.maxSec) { entry.maxSec = sec; entry.maxSecDate = l.d; }
+        if (sec <= 0) return;
+        if (!map[l.ex]) {
+          map[l.ex] = { ex: l.ex, kind, maxW: 0, maxWDate: '', maxReps: 0, maxRepsW: 0, maxRepsDate: '', max1RM: 0, max1RMDate: '', maxSec: 0, maxSecDate: '' };
+        }
+        if (sec > map[l.ex].maxSec) { map[l.ex].maxSec = sec; map[l.ex].maxSecDate = l.d; }
       } else {
         const w = Number(s.w) || 0;
         const r = Number(s.r) || 0;
-        const est = w * (1 + r / 30);
+        if (r <= 0 || (kind === 'weighted' && w <= 0)) return;
+        if (!map[l.ex]) {
+          map[l.ex] = { ex: l.ex, kind, maxW: 0, maxWDate: '', maxReps: 0, maxRepsW: 0, maxRepsDate: '', max1RM: 0, max1RMDate: '', maxSec: 0, maxSecDate: '' };
+        }
+        const entry = map[l.ex];
+        const est = calc1RM(w, r);
         if (w > entry.maxW) { entry.maxW = w; entry.maxWDate = l.d; }
         if (r > entry.maxReps || (r === entry.maxReps && w > entry.maxRepsW)) {
           entry.maxReps = r; entry.maxRepsW = w; entry.maxRepsDate = l.d;
@@ -508,6 +515,72 @@ function getAllTimePRs() {
     });
   });
   return Object.values(map).sort((a, b) => a.ex.localeCompare(b.ex));
+}
+
+function renderPRWallList() {
+  const all = getAllTimePRs();
+  if (!all.length) {
+    return '<div class="card muted">No personal records logged yet. Log a working set to start your PR Wall.</div>';
+  }
+  const q = (ui.prSearch || '').trim().toLowerCase();
+  const filtered = q
+    ? all.filter((p) => p.ex.toLowerCase().includes(q) || getMuscle(p.ex).toLowerCase().includes(q))
+    : all;
+  if (!filtered.length) {
+    return '<div class="card muted">No matching PRs found.</div>';
+  }
+  const u = unitLabel();
+  return filtered.map((p) => {
+    const muscle = getMuscle(p.ex);
+    const kindTag = p.kind === 'bodyweight' ? ' · BW' : p.kind === 'timed' ? ' · Timed' : '';
+    if (p.kind === 'timed') {
+      return `
+        <div class="card pr-card">
+          <button class="pr-card-head" data-action="open-ex-history" data-ex="${esc(p.ex)}">
+            <b>${esc(p.ex)}</b>
+            <span class="muted">${esc(muscle || 'Custom')}${kindTag}</span>
+          </button>
+          <div class="stat-pill" style="margin-top:8px">
+            <div class="label">Best Hold</div>
+            <div class="val num">${p.maxSec}s</div>
+            <div class="muted num" style="font-size:11px">${esc(p.maxSecDate || '—')}</div>
+          </div>
+        </div>
+      `;
+    }
+    const maxWLabel = p.kind === 'bodyweight'
+      ? (p.maxW > 0 ? `BW+${toDisplayWeight(p.maxW)}${u}` : 'BW')
+      : `${toDisplayWeight(p.maxW)}${u}`;
+    const repsWLabel = p.kind === 'bodyweight'
+      ? (p.maxRepsW > 0 ? `@ BW+${toDisplayWeight(p.maxRepsW)}${u}` : '@ BW')
+      : `@ ${toDisplayWeight(p.maxRepsW)}${u}`;
+    const est1RMLabel = p.max1RM > 0 ? `${Math.round(toDisplayWeight(p.max1RM) * 10) / 10}${u}` : '—';
+    return `
+      <div class="card pr-card">
+        <button class="pr-card-head" data-action="open-ex-history" data-ex="${esc(p.ex)}">
+          <b>${esc(p.ex)}</b>
+          <span class="muted">${esc(muscle || 'Custom')}${kindTag}</span>
+        </button>
+        <div class="pr-grid" style="margin-top:8px">
+          <div class="stat-pill">
+            <div class="label">Max Wt</div>
+            <div class="val num">${maxWLabel}</div>
+            <div class="muted num" style="font-size:11px">${esc(p.maxWDate || p.maxRepsDate || '—')}</div>
+          </div>
+          <div class="stat-pill">
+            <div class="label">Best Reps</div>
+            <div class="val num">${p.maxReps}</div>
+            <div class="muted num" style="font-size:11px">${repsWLabel}</div>
+          </div>
+          <div class="stat-pill">
+            <div class="label">Est. 1RM</div>
+            <div class="val num">${est1RMLabel}</div>
+            <div class="muted num" style="font-size:11px">${esc(p.max1RMDate || '—')}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
 }
 
 function getOrderedWorkoutList(date) {
@@ -597,7 +670,7 @@ function renderExercisePanel(exName, idxInList, listLen) {
   const cur = state.logs.find((l) => l.d === date && l.ex === exName);
   const sets = cur ? cur.sets : [];
   const prev = state.logs
-    .filter((l) => l.ex === exName && l.d < date)
+    .filter((l) => l.ex === exName && l.d < date && l.sets.length)
     .sort((a, b) => (a.d < b.d ? 1 : -1))[0];
 
   const prevText = prev
@@ -719,7 +792,7 @@ function viewWorkout() {
              <button class="primary sm fixed" data-action="finish-workout">Finish Workout</button>`
           : `${elapsed > 0 ? `<button class="danger sm fixed" data-action="reset-workout">Reset</button>` : ''}
              <button class="ghost sm fixed" data-action="start-workout">${elapsed > 0 ? 'Resume' : 'Start Timer'}</button>
-             ${state.logs.some((l) => l.d === date) ? `<button class="ghost sm fixed" data-action="open-summary">Summary</button>` : ''}`
+             ${state.logs.some((l) => l.d === date && l.sets.length) ? `<button class="ghost sm fixed" data-action="open-summary">Summary</button>` : ''}`
         }
       </div>
     </div>
@@ -782,7 +855,7 @@ function viewWorkout() {
 }
 
 function viewHistory() {
-  const uniqueDates = [...new Set(state.logs.map((l) => l.d))].sort();
+  const uniqueDates = [...new Set(state.logs.filter((l) => l.sets && l.sets.length).map((l) => l.d))].sort();
   const totalWorkouts = uniqueDates.length;
   const dayTags = state.dayTags || {};
   const activeDates = [...new Set([...uniqueDates, ...Object.keys(dayTags).filter((d) => dayTags[d])])];
@@ -816,7 +889,7 @@ function viewHistory() {
     cells.push(`<button class="cal-day ${hasLog ? 'has-log' : ''} ${tag ? `tag-${tag}` : ''} ${isSel ? 'selected' : ''}" data-action="sel-cal-day" data-date="${ds}">${d}</button>`);
   }
 
-  const dayLogs = state.logs.filter((l) => l.d === ui.selectedHistoryDate);
+  const dayLogs = state.logs.filter((l) => l.d === ui.selectedHistoryDate && l.sets && l.sets.length);
   const dayDur = state.sessions?.[ui.selectedHistoryDate]?.durationSec;
   const selTag = dayTags[ui.selectedHistoryDate] || '';
 
@@ -925,8 +998,18 @@ function viewSplits() {
 function renderSvgChart(pts, unit) {
   const W = 320, H = 170, pad = 28;
   const vals = pts.map((p) => p[1]);
-  const maxV = Math.max(...vals);
-  const minV = Math.min(...vals);
+  const rawMax = Math.max(...vals);
+  const rawMin = Math.min(...vals);
+  let minV = rawMin;
+  let maxV = rawMax;
+  if (minV === maxV) {
+    minV = Math.max(0, minV - 1);
+    maxV = maxV + 1;
+  } else {
+    const m = (maxV - minV) * 0.12;
+    minV = Math.max(0, minV - m);
+    maxV = maxV + m;
+  }
   const span = maxV - minV || 1;
   const X = (i) => pad + (pts.length > 1 ? (i * (W - 2 * pad)) / (pts.length - 1) : (W - 2 * pad) / 2);
   const Y = (v) => H - pad - ((v - minV) / span) * (H - 2 * pad);
@@ -934,10 +1017,11 @@ function renderSvgChart(pts, unit) {
   const areaPts = `${X(0)},${H - pad} ${linePts} ${X(pts.length - 1)},${H - pad}`;
   const latest = vals[vals.length - 1];
   const change = Math.round((latest - vals[0]) * 10) / 10;
+  const labelStep = pts.length > 7 ? Math.ceil(pts.length / 5) : 1;
 
   return `
     <div class="stat-grid">
-      <div class="stat-pill"><div class="label">Best</div><div class="val num">${maxV} ${unit}</div></div>
+      <div class="stat-pill"><div class="label">Best</div><div class="val num">${rawMax} ${unit}</div></div>
       <div class="stat-pill"><div class="label">Latest</div><div class="val num">${latest} ${unit}</div></div>
       <div class="stat-pill"><div class="label">Change</div><div class="val num" style="color:${change >= 0 ? 'var(--success)' : 'var(--danger)'}">${change >= 0 ? '+' : ''}${change}</div></div>
     </div>
@@ -953,9 +1037,11 @@ function renderSvgChart(pts, unit) {
           const y = pad + r * (H - 2 * pad);
           return `<line x1="${pad}" y1="${y}" x2="${W - pad}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3"/>`;
         }).join('')}
-        <polygon fill="url(#areaGrad)" points="${areaPts}"/>
-        <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" points="${linePts}"/>
-        ${pts.map((p, i) => `<circle cx="${X(i)}" cy="${Y(p[1])}" r="3.5" fill="var(--accent)"/><text x="${X(i)}" y="${Y(p[1]) - 8}" text-anchor="middle">${p[1]}</text>`).join('')}
+        ${pts.length > 1 ? `<polygon fill="url(#areaGrad)" points="${areaPts}"/><polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" points="${linePts}"/>` : ''}
+        ${pts.map((p, i) => {
+          const showLabel = i === 0 || i === pts.length - 1 || p[1] === rawMax || p[1] === rawMin || i % labelStep === 0;
+          return `<circle cx="${X(i)}" cy="${Y(p[1])}" r="3.5" fill="var(--accent)"/>${showLabel ? `<text x="${X(i)}" y="${Y(p[1]) - 8}" text-anchor="middle">${p[1]}</text>` : ''}`;
+        }).join('')}
         ${pts.length === 1
           ? `<text x="${X(0)}" y="${H - 8}" text-anchor="middle">${pts[0][0]}</text>`
           : `<text x="${pad}" y="${H - 8}">${pts[0][0]}</text><text x="${W - pad}" y="${H - 8}" text-anchor="end">${pts[pts.length - 1][0]}</text>`
@@ -981,6 +1067,7 @@ function buildMuscleGroupData(group, mode) {
   state.logs.forEach((l) => {
     const m = getMuscle(l.ex);
     if (!group.muscles.includes(m)) return;
+    if (getExKind(l.ex) === 'timed') return;
     const working = l.sets.filter((s) => (s.type || 'working') !== 'warmup' && (Number(s.r) || 0) > 0);
     if (!working.length) return;
     if (!byEx[l.ex]) byEx[l.ex] = {};
@@ -1003,7 +1090,7 @@ function buildMuscleGroupData(group, mode) {
       sets.forEach((s) => {
         const wDisp = toDisplayWeight(s.w);
         const r = Number(s.r) || 0;
-        const est = wDisp * (1 + r / 30);
+        const est = calc1RM(wDisp, r);
         if (est > max1RM) max1RM = est;
         if ((Number(s.w) || 0) > (Number(topSet.w) || 0) || ((Number(s.w) || 0) === (Number(topSet.w) || 0) && r > (Number(topSet.r) || 0))) {
           topSet = s;
@@ -1017,7 +1104,7 @@ function buildMuscleGroupData(group, mode) {
       };
     });
 
-    const base1RM = rawPts[0]?.max1RM || 0;
+    const base1RM = rawPts.find((p) => p.max1RM > 0)?.max1RM || 0;
     const pts = rawPts.map((p) => {
       let val = p.max1RM;
       if (mode === 'pct') {
@@ -1592,8 +1679,8 @@ const NAV_ITEMS = [
   ['settings', 'Settings', '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>']
 ];
 
-function render() {
-  const scrollY = window.scrollY;
+function render(resetScroll = false) {
+  const scrollY = resetScroll ? 0 : window.scrollY;
   document.documentElement.classList.toggle('light', state.theme === 'light');
 
   const views = {
@@ -1639,19 +1726,26 @@ async function syncStatusBar() {
 async function exportFile(content, filename, mimeType) {
   const Filesystem = getCapPlugin('Filesystem');
   const Share = getCapPlugin('Share');
-  if (Filesystem && Share) {
-    await Filesystem.writeFile({ path: filename, data: content, directory: 'CACHE', encoding: 'utf8' });
-    const uri = await Filesystem.getUri({ path: filename, directory: 'CACHE' });
-    await Share.share({ title: 'IronLog Export', files: [uri.uri] });
-  } else {
+  try {
+    if (Filesystem && Share) {
+      await Filesystem.writeFile({ path: filename, data: content, directory: 'CACHE', encoding: 'utf8' });
+      const uri = await Filesystem.getUri({ path: filename, directory: 'CACHE' });
+      await Share.share({ title: 'IronLog Export', files: [uri.uri] });
+      return true;
+    }
+    const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([content], { type: mimeType }));
+    a.href = url;
     a.download = filename;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return true;
+  } catch {
+    return false;
   }
 }
 
-function exportCSV() {
+async function exportCSV() {
   const rows = [['Date', 'Exercise', 'Set', 'Reps/Sec', 'Weight (kg)', 'Type', 'RPE', 'Note']];
   state.logs.forEach((l) => {
     const kind = getExKind(l.ex);
@@ -1661,8 +1755,8 @@ function exportCSV() {
     });
   });
   const csv = rows.map((r) => r.join(',')).join('\n');
-  exportFile(csv, `ironlog-export-${today()}.csv`, 'text/csv');
-  toast('CSV exported');
+  const ok = await exportFile(csv, `ironlog-export-${today()}.csv`, 'text/csv');
+  if (ok) toast('CSV exported');
 }
 
 function buildWorkoutSummary(date) {
@@ -1716,7 +1810,7 @@ document.addEventListener('click', async (e) => {
   if (action === 'tab') {
     ui.tab = btn.dataset.tab;
     ui.openEx = null;
-    render();
+    render(true);
     return;
   }
   if (action === 'toggle-theme') {
@@ -1894,7 +1988,7 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'copy-prev') {
     const prev = state.logs
-      .filter((l) => l.ex === exName && l.d < ui.activeDate)
+      .filter((l) => l.ex === exName && l.d < ui.activeDate && l.sets.length)
       .sort((a, b) => (a.d < b.d ? 1 : -1))[0];
     if (!prev || !prev.sets.length) return;
     const log = getOrCreateLog(ui.activeDate, exName);
@@ -2061,7 +2155,9 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'del-ex') {
     if (!confirm('Delete this exercise from your library?')) return;
+    const removed = state.ex[idx];
     state.ex.splice(idx, 1);
+    if (removed && ui.openEx === removed.n) ui.openEx = null;
     await save();
     return;
   }
@@ -2073,7 +2169,32 @@ document.addEventListener('click', async (e) => {
     const restSec = restVal ? Number(restVal) : null;
     if (!name) return toast('Enter an exercise name');
     if (ui.editExIdx != null) {
+      if (state.ex.some((x, i) => i !== ui.editExIdx && x.n.toLowerCase() === name.toLowerCase())) {
+        return toast('Exercise already exists');
+      }
+      const oldName = state.ex[ui.editExIdx].n;
       state.ex[ui.editExIdx] = { n: name, m: muscle, kind, restSec };
+      if (oldName !== name) {
+        state.logs.forEach((l) => { if (l.ex === oldName) l.ex = name; });
+        state.sp.forEach((sp) => sp.days.forEach((d) => {
+          d.e = d.e.map((x) => (x === oldName ? name : x));
+        }));
+        Object.keys(state.exOrder || {}).forEach((dt) => {
+          state.exOrder[dt] = state.exOrder[dt].map((x) => (x === oldName ? name : x));
+        });
+        Object.keys(state.hiddenEx || {}).forEach((dt) => {
+          state.hiddenEx[dt] = state.hiddenEx[dt].map((x) => (x === oldName ? name : x));
+        });
+        Object.keys(state.supersets || {}).forEach((dt) => {
+          if (state.supersets[dt][oldName] != null) {
+            state.supersets[dt][name] = state.supersets[dt][oldName];
+            delete state.supersets[dt][oldName];
+          }
+        });
+        ui.extraEx = ui.extraEx.map((x) => (x === oldName ? name : x));
+        if (ui.openEx === oldName) ui.openEx = name;
+        if (ui.historyEx === oldName) ui.historyEx = name;
+      }
     } else {
       if (state.ex.some((x) => x.n.toLowerCase() === name.toLowerCase())) return toast('Exercise already exists');
       state.ex.push({ n: name, m: muscle, kind, restSec });
@@ -2102,6 +2223,11 @@ document.addEventListener('click', async (e) => {
   if (action === 'del-split') {
     if (!confirm('Delete this split? Your logged workouts stay.')) return;
     state.sp.splice(idx, 1);
+    if (ui.splitDay) {
+      const [si, di] = ui.splitDay.split(':').map(Number);
+      if (si === idx) ui.splitDay = '';
+      else if (si > idx) ui.splitDay = `${si - 1}:${di}`;
+    }
     await save();
     return;
   }
@@ -2141,7 +2267,7 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'prog-sub') {
     ui.progressSub = btn.dataset.sub;
-    render();
+    render(true);
     return;
   }
   if (action === 'mweek-prev' || action === 'mweek-next') {
@@ -2178,13 +2304,16 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'save-body-log') {
     const d = $('#bl-date').value || today();
-    const wRaw = $('#bl-weight').value;
-    const waistCm = Number($('#bl-waist').value) || null;
-    const chestCm = Number($('#bl-chest').value) || null;
-    const armsCm = Number($('#bl-arms').value) || null;
+    const wRaw = Number($('#bl-weight').value);
+    const waistRaw = Number($('#bl-waist').value);
+    const chestRaw = Number($('#bl-chest').value);
+    const armsRaw = Number($('#bl-arms').value);
+    const waistCm = waistRaw > 0 ? waistRaw : null;
+    const chestCm = chestRaw > 0 ? chestRaw : null;
+    const armsCm = armsRaw > 0 ? armsRaw : null;
     const note = $('#bl-note').value.trim();
-    const weightKg = wRaw ? fromDisplayWeight(wRaw) : null;
-    if (!weightKg && !waistCm && !chestCm && !armsCm) return toast('Enter weight or a measurement');
+    const weightKg = wRaw > 0 ? fromDisplayWeight(wRaw) : null;
+    if (!weightKg && !waistCm && !chestCm && !armsCm) return toast('Enter a positive weight or measurement');
     state.bodyLogs = state.bodyLogs || [];
     const existingIdx = state.bodyLogs.findIndex((b) => b.d === d);
     const entry = { d, weightKg, waistCm, chestCm, armsCm, note };
@@ -2221,14 +2350,16 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'export-json') {
-    await exportFile(JSON.stringify(state), `ironlog-backup-${today()}.json`, 'application/json');
-    state.lastBackup = Date.now();
-    await save();
-    toast('Backup exported');
+    const ok = await exportFile(JSON.stringify(state), `ironlog-backup-${today()}.json`, 'application/json');
+    if (ok) {
+      state.lastBackup = Date.now();
+      await save();
+      toast('Backup exported');
+    }
     return;
   }
   if (action === 'export-csv') {
-    exportCSV();
+    await exportCSV();
     return;
   }
   if (action === 'open-ex-history') {
@@ -2394,6 +2525,7 @@ function importStrongHevyCsv(text) {
 document.addEventListener('change', async (e) => {
   if (e.target.id === 'file-csv-import') {
     const file = e.target.files[0];
+    e.target.value = '';
     if (!file) return;
     const count = importStrongHevyCsv(await file.text());
     if (count < 0) toast('Unrecognized CSV format (needs Date & Exercise columns)');
@@ -2406,6 +2538,7 @@ document.addEventListener('change', async (e) => {
   }
   if (e.target.id === 'file-import') {
     const file = e.target.files[0];
+    e.target.value = '';
     if (!file) return;
     try {
       const data = JSON.parse(await file.text());
@@ -2492,7 +2625,7 @@ document.addEventListener('input', async (e) => {
     const idx = Number(e.target.dataset.idx);
     const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
     if (log && log.sets[idx]) {
-      if (setField === 'w') log.sets[idx].w = fromDisplayWeight(e.target.value);
+      if (setField === 'w') log.sets[idx].w = Math.max(0, fromDisplayWeight(e.target.value));
       if (setField === 'r') log.sets[idx].r = Math.max(0, Number(e.target.value) || 0);
       if (setField === 'sec') log.sets[idx].sec = Math.max(0, Number(e.target.value) || 0);
       await DB.set(state);
@@ -2502,8 +2635,14 @@ document.addEventListener('input', async (e) => {
 
   const noteEx = e.target.dataset.noteEx;
   if (noteEx) {
-    const log = getOrCreateLog(ui.activeDate, noteEx);
-    log.note = e.target.value;
+    const val = e.target.value;
+    let log = state.logs.find((l) => l.d === ui.activeDate && l.ex === noteEx);
+    if (!val && log && !log.sets.length) {
+      state.logs.splice(state.logs.indexOf(log), 1);
+    } else if (val || log) {
+      if (!log) log = getOrCreateLog(ui.activeDate, noteEx);
+      log.note = val;
+    }
     await DB.set(state);
     scheduleAutoBackup();
   }

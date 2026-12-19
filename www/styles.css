@@ -210,6 +210,7 @@ button:disabled {
 
 .ex-panel-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 4px 0;
@@ -350,8 +351,8 @@ textarea {
 /* Set logging table */
 .set-grid {
   display: grid;
-  grid-template-columns: 40px 1fr 60px 52px 40px 32px 24px;
-  gap: 5px;
+  grid-template-columns: 36px 1fr 54px 46px 38px 30px 22px;
+  gap: 4px;
   align-items: center;
   padding: 5px 0;
   font-size: 12px;
@@ -746,10 +747,30 @@ svg text {
 .plate-chip.p-5 { height: 36px; background: #e5e7eb; color: #111; }
 .plate-chip.p-2_5, .plate-chip.p-1_25 { height: 30px; background: #94a3b8; color: #111; }
 
+.pr-card-head {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+}
+
 .pr-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
+}
+
+.pr-grid .stat-pill {
+  padding: 8px;
+}
+
+.pr-grid .stat-pill .val {
+  font-size: 15px;
 }
 
 .mv-row {
@@ -844,6 +865,11 @@ svg text {
   font-size: 12px;
   font-weight: 700;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  transition: bottom 0.2s ease;
+}
+
+body:has(#rest-timer:not([hidden])) .protein-fab {
+  bottom: calc(156px + env(safe-area-inset-bottom));
 }
 
 .protein-fab.done {
