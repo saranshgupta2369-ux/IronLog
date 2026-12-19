@@ -132,8 +132,21 @@ const shiftDays = (s, delta) => {
 };
 
 const KG_TO_LB = 2.20462262;
-const SET_TYPES = ['working', 'warmup', 'dropset', 'failure'];
-const SET_TYPE_LABEL = { working: '', warmup: 'WU', dropset: 'D', failure: 'F' };
+const SET_TYPES = ['normal', 'warmup', 'drop', 'failure'];
+const SET_TYPE_LABEL = { normal: '', working: '', warmup: 'W', drop: 'D', dropset: 'D', failure: 'F' };
+const normalizeSetType = (t) => {
+  if (t === 'warmup') return 'warmup';
+  if (t === 'drop' || t === 'dropset') return 'drop';
+  if (t === 'failure') return 'failure';
+  return 'normal';
+};
+const isWarmupSet = (s) => normalizeSetType(s?.type) === 'warmup';
+const DEFAULT_PROTEIN_PRESETS = [
+  { name: 'Post-workout shake', g: 25 },
+  { name: 'Soya chunks', g: 26 },
+  { name: '2 Parathas', g: 12 },
+  { name: 'Roasted peanuts', g: 10 }
+];
 const RPE_STEPS = [null, 6, 7, 7.5, 8, 8.5, 9, 9.5, 10];
 const REST_NOTIF_ID = 1001;
 const AUTO_BACKUP_PATH = 'IronLog/ironlog-auto-backup.json';
@@ -154,10 +167,16 @@ const ui = {
   scope: 'ALL',
   period: 'w',
   metric: 'v',
-  chartMode: 'pct', // pct | 1rm | top
+  chartMode: '1rm', // 1rm | top | vol | pct
   hiddenChartEx: {},
+  selectedChartEx: {}, // { [groupName]: exName } highlight filter
+  collapsedGroups: {}, // { [groupName]: true }
   chartTooltip: null, // { group, ex, date }
   progressSub: 'charts', // charts | prs | muscle | body
+  openNoteEx: null, // exercise name with expanded persistent cue editor
+  swapEx: null, // exercise name being temporarily swapped
+  swapSearch: '',
+  proteinManage: false,
   muscleWeek: weekStart(today()),
   excludeWarmups: true,
   prSearch: '',
@@ -234,6 +253,7 @@ const motion = {
   glideRects: {},
   lastCheckedKey: null,
   lastPRKey: null,
+  rowPRBadges: {}, // { [rowKey]: { label, isBaseline } }
   squashAction: null,
   searchOpen: { pr: false, 'ex-lib': false, 'ex-picker': false },
   toastTimer: null,
@@ -277,6 +297,9 @@ function closeModalSmooth() {
     ui.editExIdx = null;
     ui.editSplitIdx = null;
     ui.draftSplit = null;
+    ui.swapEx = null;
+    ui.swapSearch = '';
+    ui.proteinManage = false;
   };
   const backdrop = $('#modal .modal-backdrop');
   if (!backdrop || prefersReducedMotion()) {
@@ -458,6 +481,7 @@ function switchTab(nextTab, animate = true, needsRender = false) {
   syncTabTrack(animate, 0);
   syncHeaderScrollState();
   syncSessionTicker();
+  syncMiniBar();
   syncGlideIndicators();
 }
 
@@ -810,42 +834,109 @@ function getSessionElapsedSec(date) {
   return base + Math.max(0, live);
 }
 
+function getActiveSplitDayLabel() {
+  if (ui.splitDay) {
+    const [si, di] = ui.splitDay.split(':').map(Number);
+    const dayName = state?.sp?.[si]?.days?.[di]?.n;
+    if (dayName) return dayName;
+  }
+  return 'Workout';
+}
+
+function syncMiniBar() {
+  const bar = $('#session-mini-bar');
+  if (!bar) return;
+  const date = today();
+  const sess = state?.sessions?.[date];
+  const isRunning = Boolean(sess?.activeStart);
+  if (ui.tab === 'workout' || !isRunning) {
+    bar.hidden = true;
+    return;
+  }
+  const label = getActiveSplitDayLabel();
+  const elapsed = formatDur(getSessionElapsedSec(date));
+  bar.hidden = false;
+  bar.innerHTML = `
+    <button type="button" class="mini-bar-btn" data-action="resume-workout">
+      <span class="mini-bar-left">
+        <span class="mini-bar-dot" aria-hidden="true"></span>
+        <span>${esc(label)}</span>
+        <span class="muted">•</span>
+        <span id="mini-bar-elapsed" class="num">${elapsed}</span>
+      </span>
+      <span class="mini-bar-resume">Resume →</span>
+    </button>
+  `;
+}
+
 function syncSessionTicker() {
   clearInterval(sessionTicker);
   sessionTicker = null;
-  const sess = state?.sessions?.[ui.activeDate];
-  if (ui.tab === 'workout' && sess?.activeStart) {
+  const activeSess = state?.sessions?.[ui.activeDate];
+  const todaySess = state?.sessions?.[today()];
+  const shouldTick = (ui.tab === 'workout' && activeSess?.activeStart) || (ui.tab !== 'workout' && todaySess?.activeStart);
+  if (shouldTick) {
     sessionTicker = setInterval(() => {
-      const el = $('#session-elapsed');
-      if (el) el.textContent = formatDur(getSessionElapsedSec(ui.activeDate));
+      if (ui.tab === 'workout') {
+        const el = $('#session-elapsed');
+        if (el) el.textContent = formatDur(getSessionElapsedSec(ui.activeDate));
+      } else {
+        const mini = $('#mini-bar-elapsed');
+        if (mini) mini.textContent = formatDur(getSessionElapsedSec(today()));
+      }
     }, 1000);
   }
+}
+
+function triggerPRConfetti(anchorEl) {
+  if (prefersReducedMotion()) return;
+  const rect = anchorEl?.getBoundingClientRect?.() || { left: window.innerWidth / 2, top: window.innerHeight / 2, width: 0, height: 0 };
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const layer = document.createElement('div');
+  layer.className = 'pr-confetti-layer';
+  const colors = ['#d4f238', '#34d399', '#ffffff', '#facc15', '#38bdf8'];
+  for (let i = 0; i < 14; i++) {
+    const angle = (Math.PI * 2 * i) / 14 + (Math.random() - 0.5) * 0.35;
+    const dist = 42 + Math.random() * 58;
+    const dot = document.createElement('span');
+    dot.className = 'pr-confetti-dot';
+    dot.style.left = `${cx}px`;
+    dot.style.top = `${cy}px`;
+    dot.style.background = colors[i % colors.length];
+    dot.style.setProperty('--dx', `${Math.round(Math.cos(angle) * dist)}px`);
+    dot.style.setProperty('--dy', `${Math.round(Math.sin(angle) * dist - 18)}px`);
+    layer.append(dot);
+  }
+  document.body.append(layer);
+  setTimeout(() => layer.remove(), 1200);
 }
 
 // --- PR & Analytics Helpers ---
 const calc1RM = (w, r) => (r === 1 ? w : r > 1 ? w * (1 + r / 30) : 0);
 
-function checkPRs(exName, setObj, excludeLog) {
-  if ((setObj.type || 'working') === 'warmup') return null;
+function checkPRDetail(exName, setObj, excludeLog) {
+  if (isWarmupSet(setObj)) return null;
   const kind = getExKind(exName);
   const targetDate = excludeLog?.d || null;
   const pastSets = state.logs
     .filter((l) => l.ex === exName && l !== excludeLog && (!targetDate || l.d <= targetDate))
     .flatMap((l) => l.sets)
-    .filter((s) => (s.type || 'working') !== 'warmup');
-  if (!pastSets.length) return null;
+    .filter((s) => !isWarmupSet(s));
 
   if (kind === 'timed') {
     const sec = Number(setObj.sec ?? setObj.r) || 0;
     if (sec <= 0) return null;
+    if (!pastSets.length) return { type: 'Baseline Set', isPR: false, msg: 'Baseline Set logged' };
     const maxSec = Math.max(0, ...pastSets.map((s) => Number(s.sec ?? s.r) || 0));
-    if (sec > maxSec) return `New Duration PR: ${sec}s!`;
+    if (sec > maxSec) return { type: 'Duration PR', isPR: true, msg: `New Duration PR: ${sec}s!` };
     return null;
   }
 
   const weightKg = Number(setObj.w) || 0;
   const reps = Number(setObj.r) || 0;
   if (reps <= 0 || (kind === 'weighted' && weightKg <= 0)) return null;
+  if (!pastSets.length) return { type: 'Baseline Set', isPR: false, msg: 'Baseline Set logged' };
 
   const eps = 1e-4;
   const maxW = Math.max(0, ...pastSets.map((s) => Number(s.w) || 0));
@@ -857,13 +948,22 @@ function checkPRs(exName, setObj, excludeLog) {
   const disp1RM = toDisplayWeight(est1RM);
   const dispMax1RM = toDisplayWeight(max1RM);
 
-  if (weightKg > maxW + eps && dispW > dispMaxW) return `New Weight PR: ${kind === 'bodyweight' ? 'BW+' : ''}${dispW} ${unitLabel()}!`;
+  if (weightKg > maxW + eps && dispW > dispMaxW) {
+    return { type: 'Weight PR', isPR: true, msg: `New Weight PR: ${kind === 'bodyweight' ? 'BW+' : ''}${dispW} ${unitLabel()}!` };
+  }
   if (reps > maxRepsAtWeight && maxRepsAtWeight > 0) {
     const wLabel = kind === 'bodyweight' && weightKg === 0 ? 'BW' : `${dispW} ${unitLabel()}`;
-    return `New Rep PR: ${reps} reps @ ${wLabel}!`;
+    return { type: 'Rep PR', isPR: true, msg: `New Rep PR: ${reps} reps @ ${wLabel}!` };
   }
-  if (est1RM > max1RM + eps && disp1RM > dispMax1RM && weightKg > 0) return `New Est. 1RM PR: ${disp1RM} ${unitLabel()}!`;
+  if (est1RM > max1RM + eps && disp1RM > dispMax1RM && weightKg > 0) {
+    return { type: '1RM PR', isPR: true, msg: `New Est. 1RM PR: ${disp1RM} ${unitLabel()}!` };
+  }
   return null;
+}
+
+function checkPRs(exName, setObj, excludeLog) {
+  const detail = checkPRDetail(exName, setObj, excludeLog);
+  return detail?.isPR ? detail.msg : null;
 }
 
 function getAllTimePRs() {
@@ -871,7 +971,7 @@ function getAllTimePRs() {
   state.logs.forEach((l) => {
     const kind = getExKind(l.ex);
     l.sets.forEach((s) => {
-      if ((s.type || 'working') === 'warmup') return;
+      if (isWarmupSet(s)) return;
       if (kind === 'timed') {
         const sec = Number(s.sec ?? s.r) || 0;
         if (sec <= 0) return;
@@ -1060,7 +1160,7 @@ function renderExercisePanel(exName, idxInList, listLen) {
     : 'No previous session';
   const overloadHint = (() => {
     if (!prev || !prev.sets.length) return '';
-    const working = prev.sets.filter((s) => (s.type || 'working') !== 'warmup');
+    const working = prev.sets.filter((s) => !isWarmupSet(s));
     if (!working.length || !working.every((s) => s.done)) return '';
     if (kind === 'weighted') return `Try +${weightStep()}${unitLabel()}`;
     if (kind === 'bodyweight') return 'Try +1 rep';
@@ -1098,34 +1198,41 @@ function renderExercisePanel(exName, idxInList, listLen) {
         <span>✓</span>
         <span></span>
       </div>
-      ${sets.map((s, idx) => {
-        const prevSet = prev && prev.sets[idx] ? formatSetShort(prev.sets[idx], kind) : '—';
-        const sType = s.type || 'working';
-        const typeSuffix = SET_TYPE_LABEL[sType];
-        const rpeLabel = s.rpe != null ? s.rpe : '—';
-        const val2 = kind === 'timed' ? (s.sec ?? s.r ?? 30) : s.r;
-        const isTarget = idx === activeIdx;
-        const rowKey = `${date}|${exName}|${idx}`;
-        const drawCls = motion.lastCheckedKey === rowKey ? 'is-draw' : '';
-        const prCls = motion.lastPRKey === rowKey ? 'pr-flash' : '';
-        return `
-          <div class="swipe-row" data-swipe-type="set" data-ex="${esc(exName)}" data-idx="${idx}">
-            <div class="swipe-actions">
-              <button type="button" class="swipe-act-btn dup" data-action="dup-set" data-ex="${esc(exName)}" data-idx="${idx}">Dup</button>
-              <button type="button" class="swipe-act-btn del" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}">Del</button>
+      ${(() => {
+        let workingNum = 0;
+        return sets.map((s, idx) => {
+          const prevSet = prev && prev.sets[idx] ? formatSetShort(prev.sets[idx], kind) : '—';
+          const sType = normalizeSetType(s.type);
+          const typeBadge = SET_TYPE_LABEL[sType];
+          if (sType === 'normal') workingNum += 1;
+          const setBtnText = typeBadge || String(workingNum);
+          const rpeLabel = s.rpe != null ? s.rpe : '—';
+          const val2 = kind === 'timed' ? (s.sec ?? s.r ?? 30) : s.r;
+          const isTarget = idx === activeIdx;
+          const rowKey = `${date}|${exName}|${idx}`;
+          const drawCls = motion.lastCheckedKey === rowKey ? 'is-draw' : '';
+          const prCls = motion.lastPRKey === rowKey ? 'pr-flash' : '';
+          const rowPR = s.done ? motion.rowPRBadges[rowKey] : null;
+          return `
+            <div class="swipe-row" data-swipe-type="set" data-ex="${esc(exName)}" data-idx="${idx}">
+              <div class="swipe-actions">
+                <button type="button" class="swipe-act-btn dup" data-action="dup-set" data-ex="${esc(exName)}" data-idx="${idx}">Dup</button>
+                <button type="button" class="swipe-act-btn del" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}">Del</button>
+              </div>
+              <div class="swipe-content set-grid set-row ${s.done ? 'done' : ''} ${isTarget ? 'target-row' : ''} ${prCls}" data-select-set="${idx}" data-ex="${esc(exName)}">
+                <button class="set-type-btn ${sType}" data-action="cycle-type" data-ex="${esc(exName)}" data-idx="${idx}" title="Tap to cycle set type (1 / W / D / F)">${setBtnText}</button>
+                <span class="num muted prev-cell">${prevSet}</span>
+                <input type="number" inputmode="decimal" step="0.5" data-set-field="w" data-ex="${esc(exName)}" data-idx="${idx}" value="${toDisplayWeight(s.w)}">
+                <input type="number" inputmode="numeric" data-set-field="${kind === 'timed' ? 'sec' : 'r'}" data-ex="${esc(exName)}" data-idx="${idx}" value="${val2}">
+                <button class="rpe-btn ${s.rpe >= 9 ? 'high' : ''}" data-action="cycle-rpe" data-ex="${esc(exName)}" data-idx="${idx}" title="Cycle RPE">${rpeLabel}</button>
+                <button class="check-btn ${s.done ? 'checked' : ''} ${drawCls}" data-action="toggle-done" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Complete set">${CHECK_SVG}</button>
+                <button class="del-set-btn" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Delete set">×</button>
+              </div>
+              ${rowPR ? `<div class="set-pr-strip"><span class="pr-row-badge ${rowPR.isBaseline ? 'is-baseline' : ''}">${esc(rowPR.label)}</span></div>` : ''}
             </div>
-            <div class="swipe-content set-grid set-row ${s.done ? 'done' : ''} ${isTarget ? 'target-row' : ''} ${prCls}" data-select-set="${idx}" data-ex="${esc(exName)}">
-              <button class="set-type-btn ${sType}" data-action="cycle-type" data-ex="${esc(exName)}" data-idx="${idx}" title="Tap to cycle set type (W / WU / D / F)">${idx + 1}${typeSuffix ? `·${typeSuffix}` : ''}</button>
-              <span class="num muted prev-cell">${prevSet}</span>
-              <input type="number" inputmode="decimal" step="0.5" data-set-field="w" data-ex="${esc(exName)}" data-idx="${idx}" value="${toDisplayWeight(s.w)}">
-              <input type="number" inputmode="numeric" data-set-field="${kind === 'timed' ? 'sec' : 'r'}" data-ex="${esc(exName)}" data-idx="${idx}" value="${val2}">
-              <button class="rpe-btn ${s.rpe >= 9 ? 'high' : ''}" data-action="cycle-rpe" data-ex="${esc(exName)}" data-idx="${idx}" title="Cycle RPE">${rpeLabel}</button>
-              <button class="check-btn ${s.done ? 'checked' : ''} ${drawCls}" data-action="toggle-done" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Complete set">${CHECK_SVG}</button>
-              <button class="del-set-btn" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Delete set">×</button>
-            </div>
-          </div>
-        `;
-      }).join('')}
+          `;
+        }).join('');
+      })()}
 
       ${sets.length ? `
         <div class="stepper-bar">
@@ -1147,7 +1254,7 @@ function renderExercisePanel(exName, idxInList, listLen) {
         ${prev && prev.sets.length ? `<button class="ghost sm" data-action="copy-prev" data-ex="${esc(exName)}">Copy Prev (${prev.sets.length})</button>` : ''}
         <span class="muted fixed" style="font-size:12px">Rest: ${restSec}s</span>
       </div>
-      <input class="note-input" type="text" placeholder="Exercise notes (e.g. tempo, seat height, grip)..." data-note-ex="${esc(exName)}" value="${esc(cur?.note || '')}">
+      <input class="note-input" type="text" placeholder="Session note (today only)..." data-note-ex="${esc(exName)}" value="${esc(cur?.note || '')}">
     </div>
   `;
 }
@@ -1220,21 +1327,36 @@ function viewWorkout() {
         const ssGroup = supMap[exName];
         const kind = getExKind(exName);
         const kindTag = kind === 'bodyweight' ? ' · BW' : kind === 'timed' ? ' · Timed' : '';
+        const swappedFrom = state.swappedEx?.[date]?.[exName] || '';
+        const persistentNote = state.exNotes?.[exName] || '';
+        const isNoteOpen = ui.openNoteEx === exName;
         return `
           <div class="ex-card ${isOpen ? 'open' : ''} ${ssGroup ? 'superset' : ''}" data-ex-card="${esc(exName)}" data-ex-idx="${i}">
             <div class="ex-header-wrap">
               <button type="button" class="drag-handle" data-drag-handle="1" aria-label="Drag to reorder ${esc(exName)}" title="Drag to reorder">⋮⋮</button>
-              <button class="ex-header" data-action="toggle-ex" data-ex="${esc(exName)}" style="padding-left:4px">
+              <button class="ex-header" data-action="toggle-ex" data-ex="${esc(exName)}" style="padding-left:4px;padding-right:6px">
                 <div class="ex-header-left">
                   <span class="ex-title">
                     ${ssGroup ? `<span class="ss-tag">SS ${esc(ssGroup)}</span>` : ''}
                     ${esc(exName)}
+                    ${swappedFrom ? `<span class="swapped-chip" title="Swapped for ${esc(swappedFrom)}">Swapped</span>` : ''}
                   </span>
-                  <span class="ex-meta">${esc(getMuscle(exName) || 'Custom')}${kindTag}</span>
+                  <span class="ex-meta">${esc(getMuscle(exName) || 'Custom')}${kindTag}${swappedFrom ? ` · for ${esc(swappedFrom)}` : ''}</span>
                 </div>
                 <span class="ex-badge ${count ? 'has-sets' : ''}">${count ? `${doneCount}/${count} sets` : 'Log'}</span>
               </button>
+              <div class="ex-head-actions">
+                <button type="button" class="ex-chip-btn ${persistentNote ? 'has-note' : ''}" data-action="toggle-ex-note" data-ex="${esc(exName)}" aria-label="Exercise cues" title="Exercise cues / notes">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
+                </button>
+                <button type="button" class="ex-chip-btn" data-action="open-swap-ex" data-ex="${esc(exName)}" aria-label="Swap exercise for today" title="Swap exercise (today only)">⇄</button>
+              </div>
             </div>
+            ${isNoteOpen ? `
+              <div class="ex-quick-note-wrap">
+                <input class="ex-quick-note-input" type="text" placeholder="Persistent gym cues (e.g. Seat hole 4, pause 1s)..." data-ex-cue="${esc(exName)}" value="${esc(persistentNote)}">
+              </div>
+            ` : ''}
             ${isOpen ? renderExercisePanel(exName, i, list.length) : ''}
           </div>
         `;
@@ -1455,7 +1577,7 @@ const CHART_MUSCLE_GROUPS = [
   { name: 'Triceps', muscles: ['Triceps'] },
   { name: 'Core', muscles: ['Abs'] }
 ];
-const CHART_COLORS = ['#84cc16', '#38bdf8', '#f97316', '#a855f7', '#ec4899', '#14b8a6'];
+const CHART_COLORS = ['#84cc16', '#38bdf8', '#f97316', '#a855f7', '#ec4899', '#14b8a6', '#eab308', '#fb7185'];
 
 function buildMuscleGroupData(group, mode) {
   const byEx = {};
@@ -1463,7 +1585,7 @@ function buildMuscleGroupData(group, mode) {
     const m = getMuscle(l.ex);
     if (!group.muscles.includes(m)) return;
     if (getExKind(l.ex) === 'timed') return;
-    const working = l.sets.filter((s) => (s.type || 'working') !== 'warmup' && (Number(s.r) || 0) > 0);
+    const working = l.sets.filter((s) => !isWarmupSet(s) && (Number(s.r) || 0) > 0);
     if (!working.length) return;
     if (!byEx[l.ex]) byEx[l.ex] = {};
     const existing = byEx[l.ex][l.d] || [];
@@ -1472,7 +1594,7 @@ function buildMuscleGroupData(group, mode) {
 
   const exNames = Object.keys(byEx)
     .sort((a, b) => Object.keys(byEx[b]).length - Object.keys(byEx[a]).length || a.localeCompare(b))
-    .slice(0, 6);
+    .slice(0, 8);
 
   if (!exNames.length) return null;
 
@@ -1482,11 +1604,14 @@ function buildMuscleGroupData(group, mode) {
       const sets = byEx[exName][d];
       let topSet = sets[0];
       let max1RM = 0;
+      let maxVol = 0;
       sets.forEach((s) => {
         const wDisp = toDisplayWeight(s.w);
         const r = Number(s.r) || 0;
         const est = calc1RM(wDisp, r);
+        const vol = wDisp * r;
         if (est > max1RM) max1RM = est;
+        if (vol > maxVol) maxVol = vol;
         if ((Number(s.w) || 0) > (Number(topSet.w) || 0) || ((Number(s.w) || 0) === (Number(topSet.w) || 0) && r > (Number(topSet.r) || 0))) {
           topSet = s;
         }
@@ -1495,6 +1620,7 @@ function buildMuscleGroupData(group, mode) {
         date: d,
         topWDisp: toDisplayWeight(topSet.w),
         topReps: Number(topSet.r) || 0,
+        maxVol: Math.round(maxVol * 10) / 10,
         max1RM: Math.round(max1RM * 10) / 10
       };
     });
@@ -1506,6 +1632,8 @@ function buildMuscleGroupData(group, mode) {
         val = base1RM > 0 ? Math.round(((p.max1RM - base1RM) / base1RM) * 1000) / 10 : 0;
       } else if (mode === 'top') {
         val = p.topWDisp;
+      } else if (mode === 'vol') {
+        val = p.maxVol;
       }
       return { ...p, val };
     });
@@ -1518,6 +1646,8 @@ function buildMuscleGroupData(group, mode) {
 
 function renderMuscleGroupCard(groupData, mode) {
   const u = unitLabel();
+  const isCollapsed = Boolean(ui.collapsedGroups?.[groupData.name]);
+  const selectedEx = ui.selectedChartEx?.[groupData.name] || '';
   const visibleSeries = groupData.series.filter((s) => !ui.hiddenChartEx[`${groupData.name}:${s.ex}`]);
   const dates = [...new Set(visibleSeries.flatMap((s) => s.pts.map((p) => p.date)))].sort();
 
@@ -1525,11 +1655,12 @@ function renderMuscleGroupCard(groupData, mode) {
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  let chartInner = '<div class="muted" style="padding:28px 0;text-align:center">Tap an exercise pill below to show its line.</div>';
+  let chartInner = '<div class="muted" style="padding:28px 0;text-align:center">No working sets in this group yet.</div>';
   let activeTip = null;
 
-  if (visibleSeries.length && dates.length) {
-    const allVals = visibleSeries.flatMap((s) => s.pts.map((p) => p.val));
+  if (!isCollapsed && visibleSeries.length && dates.length) {
+    const scaleSeries = selectedEx ? visibleSeries.filter((s) => s.ex === selectedEx) : visibleSeries;
+    const allVals = (scaleSeries.length ? scaleSeries : visibleSeries).flatMap((s) => s.pts.map((p) => p.val));
     let minV = Math.min(...allVals);
     let maxV = Math.max(...allVals);
     if (mode === 'pct') {
@@ -1537,11 +1668,11 @@ function renderMuscleGroupCard(groupData, mode) {
       maxV = Math.max(0, maxV);
     }
     if (minV === maxV) {
-      const pad = mode === 'pct' ? 10 : 5;
+      const pad = mode === 'pct' ? 10 : mode === 'vol' ? 50 : 5;
       minV = mode === 'pct' ? minV - pad : Math.max(0, minV - pad);
       maxV = maxV + pad;
     } else {
-      const margin = (maxV - minV) * 0.12;
+      const margin = (maxV - minV) * 0.14;
       minV = mode === 'pct' ? minV - margin : Math.max(0, minV - margin);
       maxV = maxV + margin;
     }
@@ -1577,19 +1708,26 @@ function renderMuscleGroupCard(groupData, mode) {
         }).join('')}
         ${zeroY != null ? `<line x1="${padL}" y1="${zeroY}" x2="${W - padR}" y2="${zeroY}" stroke="var(--border-strong)" stroke-width="1"/>` : ''}
         ${visibleSeries.map((s) => {
+          const isFocus = !selectedEx || selectedEx === s.ex;
+          const lineOpacity = isFocus ? (selectedEx ? 1 : 0.7) : 0.14;
+          const dotOpacity = isFocus ? 1 : 0.18;
+          const strokeW = selectedEx === s.ex ? 2.8 : 1.8;
           const linePts = s.pts.map((p) => `${X(p.date)},${Y(p.val)}`).join(' ');
           return `
-            ${s.pts.length > 1 ? `<polyline fill="none" stroke="${s.color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="${linePts}"/>` : ''}
-            ${s.pts.map((p) => {
-              const cx = X(p.date);
-              const cy = Y(p.val);
-              const isSel = activeTip && activeTip.ex === s.ex && activeTip.date === p.date;
-              return `
-                ${isSel ? `<circle cx="${cx}" cy="${cy}" r="7.5" fill="none" stroke="${s.color}" stroke-width="1.8" opacity="0.7"/>` : ''}
-                <circle cx="${cx}" cy="${cy}" r="4" fill="${s.color}" stroke="var(--surface)" stroke-width="1.4"/>
-                <circle cx="${cx}" cy="${cy}" r="14" fill="transparent" class="chart-dot-hit" data-action="chart-dot" data-group="${esc(groupData.name)}" data-ex="${esc(s.ex)}" data-date="${esc(p.date)}"/>
-              `;
-            }).join('')}
+            <g opacity="${dotOpacity}">
+              ${s.pts.length > 1 && isFocus ? `<polyline fill="none" stroke="${s.color}" stroke-width="${strokeW}" stroke-linejoin="round" stroke-linecap="round" opacity="${lineOpacity}" points="${linePts}"/>` : ''}
+              ${s.pts.map((p) => {
+                const cx = X(p.date);
+                const cy = Y(p.val);
+                const isSel = activeTip && activeTip.ex === s.ex && activeTip.date === p.date;
+                const rDot = selectedEx === s.ex ? 5 : 4;
+                return `
+                  ${isSel ? `<circle cx="${cx}" cy="${cy}" r="8" fill="none" stroke="${s.color}" stroke-width="1.8" opacity="0.8"/>` : ''}
+                  <circle cx="${cx}" cy="${cy}" r="${rDot}" fill="${s.color}" stroke="var(--surface)" stroke-width="1.4"/>
+                  <circle cx="${cx}" cy="${cy}" r="14" fill="transparent" class="chart-dot-hit" data-action="chart-dot" data-group="${esc(groupData.name)}" data-ex="${esc(s.ex)}" data-date="${esc(p.date)}"/>
+                `;
+              }).join('')}
+            </g>
           `;
         }).join('')}
         ${dates.length === 1
@@ -1603,36 +1741,42 @@ function renderMuscleGroupCard(groupData, mode) {
 
   return `
     <div class="card muscle-chart-card">
-      <div class="row" style="margin-bottom:6px">
-        <b style="font-size:15px">${esc(groupData.name)}</b>
-        <span class="muted fixed" style="font-size:12px">${groupData.series.length} exercise${groupData.series.length > 1 ? 's' : ''}</span>
-      </div>
-      ${activeTip ? `
-        <div class="chart-tooltip">
-          <div class="row" style="margin-bottom:2px">
-            <span style="display:flex;align-items:center;gap:6px">
-              <span class="legend-dot" style="background:${activeTip.color}"></span>
-              <b>${esc(activeTip.ex)}</b>
-            </span>
-            <button class="del-set-btn fixed" data-action="close-chart-tip" aria-label="Close tooltip">×</button>
-          </div>
-          <div class="num muted" style="font-size:12px">
-            ${esc(activeTip.date)} · Top: <b>${activeTip.topWDisp}${u} × ${activeTip.topReps}</b> · Est 1RM: <b>${activeTip.max1RM}${u}</b>${mode === 'pct' ? ` (${activeTip.val > 0 ? '+' : ''}${activeTip.val}%)` : ''}
-          </div>
+      <button type="button" class="mg-head-btn ${isCollapsed ? 'is-collapsed' : ''}" data-action="toggle-mg-collapse" data-group="${esc(groupData.name)}" style="margin-bottom:${isCollapsed ? '0' : '8px'}">
+        <span style="display:flex;align-items:center;gap:8px">
+          <b style="font-size:15px">${esc(groupData.name)}</b>
+          <span class="muted" style="font-size:12px">${groupData.series.length} exercise${groupData.series.length > 1 ? 's' : ''}</span>
+        </span>
+        <span class="mg-chevron">▾</span>
+      </button>
+      ${isCollapsed ? '' : `
+        <div class="chart-legend" style="margin-top:0;margin-bottom:8px">
+          ${groupData.series.map((s) => {
+            const isSelected = selectedEx === s.ex;
+            const isDimmed = Boolean(selectedEx && !isSelected);
+            return `
+              <button class="legend-pill ${isSelected ? 'is-selected' : ''} ${isDimmed ? 'is-dimmed' : ''}" data-action="select-chart-ex" data-group="${esc(groupData.name)}" data-ex="${esc(s.ex)}">
+                <span class="legend-dot" style="background:${s.color}"></span>
+                <span>${esc(s.ex)}</span>
+              </button>
+            `;
+          }).join('')}
         </div>
-      ` : ''}
-      ${chartInner}
-      <div class="chart-legend">
-        ${groupData.series.map((s) => {
-          const isHidden = Boolean(ui.hiddenChartEx[`${groupData.name}:${s.ex}`]);
-          return `
-            <button class="legend-pill ${isHidden ? 'is-hidden' : ''}" data-action="toggle-chart-ex" data-group="${esc(groupData.name)}" data-ex="${esc(s.ex)}">
-              <span class="legend-dot" style="background:${s.color}"></span>
-              <span>${esc(s.ex)}</span>
-            </button>
-          `;
-        }).join('')}
-      </div>
+        ${activeTip ? `
+          <div class="chart-tooltip">
+            <div class="row" style="margin-bottom:2px">
+              <span style="display:flex;align-items:center;gap:6px">
+                <span class="legend-dot" style="background:${activeTip.color}"></span>
+                <b>${esc(activeTip.ex)}</b>
+              </span>
+              <button class="del-set-btn fixed" data-action="close-chart-tip" aria-label="Close tooltip">×</button>
+            </div>
+            <div class="num muted" style="font-size:12px">
+              ${esc(activeTip.date)} · Best: <b>${activeTip.topWDisp} ${u} × ${activeTip.topReps}</b> · e1RM: <b>${activeTip.max1RM} ${u}</b>${mode === 'vol' ? ` · Vol: <b>${activeTip.maxVol}</b>` : mode === 'pct' ? ` (${activeTip.val > 0 ? '+' : ''}${activeTip.val}%)` : ''}
+            </div>
+          </div>
+        ` : ''}
+        ${chartInner}
+      `}
     </div>
   `;
 }
@@ -1668,7 +1812,7 @@ function viewProgress() {
       if (l.d < wkStart || l.d > wkEnd) return;
       const m = getMuscle(l.ex);
       if (!m) return;
-      const working = l.sets.filter((s) => (s.type || 'working') !== 'warmup').length;
+      const working = l.sets.filter((s) => !isWarmupSet(s)).length;
       counts[m] = (counts[m] || 0) + working;
     });
     const totalSets = Object.values(counts).reduce((a, b) => a + b, 0);
@@ -1767,9 +1911,10 @@ function viewProgress() {
     <h2>Progress</h2>
     ${subNav}
     <div class="pill-bar" data-glide-id="chart-mode" style="margin-bottom:10px">
-      <button class="pill ${mode === 'pct' ? 'active' : ''}" data-action="chart-mode" data-mode="pct">% Strength Gain</button>
       <button class="pill ${mode === '1rm' ? 'active' : ''}" data-action="chart-mode" data-mode="1rm">Est. 1RM (${u})</button>
       <button class="pill ${mode === 'top' ? 'active' : ''}" data-action="chart-mode" data-mode="top">Top Set (${u})</button>
+      <button class="pill ${mode === 'vol' ? 'active' : ''}" data-action="chart-mode" data-mode="vol">Volume (${u})</button>
+      <button class="pill ${mode === 'pct' ? 'active' : ''}" data-action="chart-mode" data-mode="pct">% Gain</button>
     </div>
     ${groupCards || '<div class="card muted">No working sets logged yet. Log a workout to see muscle group charts.</div>'}
   `;
@@ -1869,6 +2014,25 @@ function renderSplitChips(di) {
     .filter((e) => !q || e.n.toLowerCase().includes(q) || e.m.toLowerCase().includes(q))
     .map((e) => `<button class="${day.e.includes(e.n) ? 'active' : 'ghost'}" data-action="toggle-day-ex" data-idx="${di}" data-ex="${esc(e.n)}">${esc(e.n)}</button>`)
     .join('');
+}
+
+function renderSwapItems() {
+  const fromEx = ui.swapEx || '';
+  const fromMuscle = getMuscle(fromEx);
+  const q = (ui.swapSearch || '').trim().toLowerCase();
+  const candidates = state.ex.filter((e) => e.n !== fromEx && (!q || e.n.toLowerCase().includes(q) || e.m.toLowerCase().includes(q)));
+  candidates.sort((a, b) => {
+    const aSame = a.m === fromMuscle ? 0 : 1;
+    const bSame = b.m === fromMuscle ? 0 : 1;
+    return aSame - bSame || a.n.localeCompare(b.n);
+  });
+  const html = candidates.slice(0, 40).map((e) => `
+    <button class="picker-item" data-action="do-swap-ex" data-ex="${esc(e.n)}">
+      <span><b>${esc(e.n)}</b>${e.m === fromMuscle ? ' <span class="overload-pill">Same muscle</span>' : ''}</span>
+      <span class="muted">${esc(e.m)}</span>
+    </button>
+  `).join('');
+  return html || '<p class="muted" style="padding:10px 0">No matching exercises. Type a custom name above to swap.</p>';
 }
 
 function viewModal() {
@@ -2033,38 +2197,90 @@ function viewModal() {
       </div>
     `;
   }
+  if (ui.modal === 'swap-ex' && ui.swapEx) {
+    const fromEx = ui.swapEx;
+    const fromMuscle = getMuscle(fromEx);
+    return `
+      <div class="modal-backdrop is-sheet" data-sheet-backdrop="1">
+        <div class="modal-sheet">
+          <div class="sheet-grabber"></div>
+          <div class="row" style="margin-bottom:8px">
+            <div>
+              <h2 style="margin:0">Swap Exercise</h2>
+              <div class="muted" style="font-size:12px">Today only · replacing <b>${esc(fromEx)}</b>${fromMuscle ? ` (${esc(fromMuscle)})` : ''}</div>
+            </div>
+            <button class="ghost sm fixed" data-action="close-modal">Close</button>
+          </div>
+          <div class="row" style="margin-bottom:10px">
+            <input id="swap-search" type="search" placeholder="Search or type custom exercise..." data-search="swap-ex" value="${esc(ui.swapSearch)}">
+            <button class="primary sm fixed" data-action="do-swap-custom">Use Custom</button>
+          </div>
+          <div id="swap-list" class="picker-list">${renderSwapItems()}</div>
+        </div>
+      </div>
+    `;
+  }
   if (ui.modal === 'protein') {
-    const date = ui.activeDate;
+    const date = today();
     const pTarget = state.protein?.target || 150;
     const pToday = state.protein?.logs?.[date] || 0;
     const pPct = Math.min(100, Math.round((pToday / Math.max(1, pTarget)) * 100));
+    const presets = Array.isArray(state.protein?.presets) ? state.protein.presets : DEFAULT_PROTEIN_PRESETS;
     return `
-      <div class="modal-backdrop">
-        <div class="modal-card">
+      <div class="modal-backdrop is-sheet" data-sheet-backdrop="1">
+        <div class="modal-sheet">
+          <div class="sheet-grabber"></div>
           <div class="row" style="margin-bottom:10px">
-            <h2 style="margin:0">Daily Protein</h2>
-            <span class="muted num fixed">${esc(date)}</span>
+            <div>
+              <h2 style="margin:0">Daily Protein</h2>
+              <div class="muted num" style="font-size:12px">${esc(date)}</div>
+            </div>
+            <div class="row fixed" style="gap:6px">
+              <button class="ghost sm fixed" data-action="toggle-protein-manage">${ui.proteinManage ? 'Done' : 'Presets'}</button>
+              <button class="ghost sm fixed" data-action="close-modal">×</button>
+            </div>
           </div>
-          <div class="card">
+          <div class="card" style="margin-bottom:12px">
             <div class="row" style="margin-bottom:8px">
               <div class="num" style="font-size:20px;font-weight:800">${pToday}g <span class="muted" style="font-size:14px;font-weight:500">/ <button class="inline-link num" data-action="edit-protein-target">${pTarget}g</button></span></div>
               <span class="num muted fixed">${pPct}%</span>
             </div>
             <div class="mv-track"><div class="mv-fill ${pToday >= pTarget ? 'in-zone' : ''}" style="width:${pPct}%"></div></div>
           </div>
-          <div class="row" style="margin-bottom:10px">
-            <button class="ghost sm num" data-action="add-protein" data-g="10">+10g</button>
-            <button class="ghost sm num" data-action="add-protein" data-g="20">+20g</button>
-            <button class="ghost sm num" data-action="add-protein" data-g="30">+30g</button>
-            <button class="ghost sm num" data-action="add-protein" data-g="40">+40g</button>
-          </div>
+          ${ui.proteinManage ? `
+            <div class="card" style="margin-bottom:12px">
+              <div class="muted" style="font-size:12px;margin-bottom:8px">Add or remove quick-add presets</div>
+              <div class="row" style="margin-bottom:8px">
+                <input id="preset-name" type="text" placeholder="Food name (e.g. Whey)">
+                <input id="preset-g" type="number" inputmode="numeric" placeholder="g" style="max-width:74px">
+                <button class="primary sm fixed" data-action="add-protein-preset">+</button>
+              </div>
+              ${presets.length ? presets.map((p, i) => `
+                <div class="preset-manage-row">
+                  <span><b>${esc(p.name)}</b> <span class="muted num">+${p.g}g</span></span>
+                  <button class="danger xs fixed" data-action="del-protein-preset" data-idx="${i}">×</button>
+                </div>
+              `).join('') : '<p class="muted" style="font-size:12px">No presets yet.</p>'}
+            </div>
+          ` : `
+            <div class="preset-grid">
+              ${presets.map((p) => `
+                <button type="button" class="preset-card" data-action="add-protein" data-g="${p.g}" data-label="${esc(p.name)}">
+                  <span class="preset-g num">+${p.g}g</span>
+                  <span class="preset-name">${esc(p.name)}</span>
+                </button>
+              `).join('')}
+            </div>
+          `}
           <div class="row" style="margin-bottom:12px">
-            <input id="protein-custom" type="number" inputmode="numeric" placeholder="Custom grams (e.g. 25)">
-            <button class="primary fixed" data-action="add-protein-custom">Add</button>
+            <button type="button" class="ghost sm fixed num" data-action="step-protein-custom" data-delta="-5">-5</button>
+            <input id="protein-custom" type="number" inputmode="numeric" value="25" placeholder="Custom g">
+            <button type="button" class="ghost sm fixed num" data-action="step-protein-custom" data-delta="5">+5</button>
+            <button type="button" class="primary sm fixed" data-action="add-protein-custom">Add</button>
           </div>
           <div class="row">
-            ${pToday > 0 ? `<button class="danger sm" data-action="reset-protein" data-hold="reset-protein" data-hold-label="Hold to reset">Reset</button>` : ''}
-            <button class="ghost" data-action="close-modal">Close</button>
+            ${pToday > 0 ? `<button type="button" class="danger sm fixed" data-action="reset-protein">Reset Today</button>` : '<span></span>'}
+            <button type="button" class="ghost sm fixed" data-action="close-modal">Close</button>
           </div>
         </div>
       </div>
@@ -2144,7 +2360,8 @@ function render(resetScroll = false, animateTab = false) {
   motion.lastModal = ui.modal;
 
   const pTarget = state.protein?.target || 150;
-  const pToday = state.protein?.logs?.[ui.activeDate] || 0;
+  const pDate = today();
+  const pToday = state.protein?.logs?.[pDate] || 0;
   const pDone = pToday >= pTarget;
   $('#protein-bubble').innerHTML = `
     <button class="protein-fab ${pDone ? 'done' : ''}" data-action="open-protein" title="Daily Protein Counter">
@@ -2174,6 +2391,7 @@ function render(resetScroll = false, animateTab = false) {
   updateWakeButton();
   syncStatusBar();
   syncSessionTicker();
+  syncMiniBar();
   syncHeaderScrollState();
   syncGlideIndicators();
   const appEl = $('#app');
@@ -2240,7 +2458,7 @@ function buildWorkoutSummary(date) {
   const prs = [];
   dayLogs.forEach((l) => {
     l.sets.forEach((s) => {
-      if ((s.type || 'working') === 'warmup') return;
+      if (isWarmupSet(s)) return;
       workingSets += 1;
       volume += (s.r || 0) * toDisplayWeight(s.w || 0);
       if (checkPRs(l.ex, s, l) && !prs.includes(l.ex)) prs.push(l.ex);
@@ -2261,6 +2479,16 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     tickRestTimer();
     syncWakeLock();
+    syncMiniBar();
+    // Auto-refresh macro pill if local date rolled over past midnight
+    const pTarget = state?.protein?.target || 150;
+    const pToday = state?.protein?.logs?.[today()] || 0;
+    const fab = document.querySelector('.protein-fab');
+    if (fab) {
+      fab.classList.toggle('done', pToday >= pTarget);
+      const span = fab.querySelector('span');
+      if (span) span.textContent = `${pToday}/${pTarget}g`;
+    }
   }
 });
 
@@ -2320,6 +2548,10 @@ document.addEventListener('click', async (e) => {
 
   const btn = e.target.closest('[data-action]');
   if (!btn) {
+    if (e.target.dataset?.sheetBackdrop) {
+      closeModalSmooth();
+      return;
+    }
     const row = e.target.closest('[data-select-set]');
     if (row) selectActiveSetRow(row);
     return;
@@ -2605,25 +2837,107 @@ document.addEventListener('click', async (e) => {
     await save();
     return;
   }
+  if (action === 'resume-workout') {
+    haptic(8);
+    switchTab('workout', true);
+    return;
+  }
+  if (action === 'toggle-ex-note') {
+    haptic(6);
+    ui.openNoteEx = ui.openNoteEx === exName ? null : exName;
+    render();
+    if (ui.openNoteEx) {
+      setTimeout(() => {
+        const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/(["\\])/g, '\\$1'));
+        document.querySelector(`[data-ex-cue="${escSel(ui.openNoteEx)}"]`)?.focus();
+      }, 40);
+    }
+    return;
+  }
+  if (action === 'open-swap-ex') {
+    recordModalOrigin(btn);
+    ui.swapEx = exName;
+    ui.swapSearch = '';
+    ui.modal = 'swap-ex';
+    render();
+    return;
+  }
+  if (action === 'do-swap-ex' || action === 'do-swap-custom') {
+    const fromEx = ui.swapEx;
+    if (!fromEx) return;
+    let toEx = action === 'do-swap-ex' ? exName : ($('#swap-search')?.value || '').trim();
+    if (!toEx) return toast('Enter a custom exercise name');
+    if (toEx.toLowerCase() === fromEx.toLowerCase()) return toast('Pick a different exercise');
+
+    // If custom one-off exercise doesn't exist in library, add it under same muscle group
+    const existingDef = state.ex.find((e) => e.n.toLowerCase() === toEx.toLowerCase());
+    if (existingDef) {
+      toEx = existingDef.n;
+    } else {
+      const m = getMuscle(fromEx) || guessMuscle(toEx);
+      state.ex.push({ n: toEx, m, kind: DEFAULT_BODYWEIGHT.has(toEx) ? 'bodyweight' : 'weighted', restSec: null });
+    }
+
+    const date = ui.activeDate;
+    const list = getOrderedWorkoutList(date);
+    const pos = list.indexOf(fromEx);
+
+    // Swap strictly for this session date (never mutates state.sp templates)
+    state.hiddenEx[date] = state.hiddenEx[date] || [];
+    if (!state.hiddenEx[date].includes(fromEx)) state.hiddenEx[date].push(fromEx);
+    state.hiddenEx[date] = state.hiddenEx[date].filter((x) => x !== toEx);
+
+    const newOrder = list.filter((x) => x !== toEx);
+    if (pos >= 0) newOrder[pos] = toEx;
+    else newOrder.push(toEx);
+    state.exOrder[date] = newOrder;
+
+    state.swappedEx = state.swappedEx || {};
+    state.swappedEx[date] = state.swappedEx[date] || {};
+    const origFrom = state.swappedEx[date][fromEx] || fromEx;
+    delete state.swappedEx[date][fromEx];
+    state.swappedEx[date][toEx] = origFrom;
+
+    if (!ui.extraEx.includes(toEx)) ui.extraEx.push(toEx);
+    if (ui.openEx === fromEx) ui.openEx = toEx;
+    ui.activeSetIdx = null;
+    ui.swapEx = null;
+    ui.swapSearch = '';
+    haptic([10, 20]);
+    toast(`Swapped ${fromEx} → ${toEx} (today only)`);
+    closeModalSmooth();
+    await DB.set(state);
+    scheduleAutoBackup();
+    return;
+  }
   if (action === 'toggle-done') {
     const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
     if (!log || !log.sets[idx]) return;
     const set = log.sets[idx];
+    const rowKey = `${ui.activeDate}|${exName}|${idx}`;
     set.done = !set.done;
     if (set.done) {
-      motion.lastCheckedKey = `${ui.activeDate}|${exName}|${idx}`;
-      haptic([12, 24]);
+      motion.lastCheckedKey = rowKey;
       if (ui.activeDate === today()) {
         ensureSessionStarted(ui.activeDate);
       }
-      const prMsg = checkPRs(exName, set, log);
-      if (prMsg) {
-        motion.lastPRKey = `${ui.activeDate}|${exName}|${idx}`;
-        haptic([20, 40, 20, 40, 30]);
-        toast(prMsg, { isPR: true, duration: 3400 });
+      const prDetail = checkPRDetail(exName, set, log);
+      if (prDetail?.isPR) {
+        motion.lastPRKey = rowKey;
+        motion.rowPRBadges[rowKey] = { label: `NEW PR · ${prDetail.type}`, isBaseline: false };
+        haptic([40, 30, 60]);
+        triggerPRConfetti(btn);
+        toast(prDetail.msg, { isPR: true, duration: 3400 });
+      } else if (prDetail?.type === 'Baseline Set') {
+        motion.rowPRBadges[rowKey] = { label: 'Baseline Set', isBaseline: true };
+        haptic([12, 24]);
+      } else {
+        delete motion.rowPRBadges[rowKey];
+        haptic([12, 24]);
       }
       if (ui.activeDate === today()) startRest(getExRest(exName));
     } else {
+      delete motion.rowPRBadges[rowKey];
       haptic(6);
     }
     await save();
@@ -2635,8 +2949,10 @@ document.addEventListener('click', async (e) => {
     haptic(6);
     const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/(["\\])/g, '\\$1'));
     motion.squashAction = `[data-action="cycle-type"][data-ex="${escSel(exName)}"][data-idx="${idx}"]`;
-    const cur = log.sets[idx].type || 'working';
-    log.sets[idx].type = SET_TYPES[(SET_TYPES.indexOf(cur) + 1) % SET_TYPES.length];
+    const cur = normalizeSetType(log.sets[idx].type);
+    const next = SET_TYPES[(SET_TYPES.indexOf(cur) + 1) % SET_TYPES.length];
+    log.sets[idx].type = next;
+    if (next === 'warmup') delete motion.rowPRBadges[`${ui.activeDate}|${exName}|${idx}`];
     await save();
     return;
   }
@@ -2677,6 +2993,9 @@ document.addEventListener('click', async (e) => {
       const savedNote = log.note || '';
       log.sets.splice(curIdx, 1);
       if (!log.sets.length && !log.note) state.logs.splice(state.logs.indexOf(log), 1);
+      Object.keys(motion.rowPRBadges).forEach((k) => {
+        if (k.startsWith(`${date}|${exName}|`)) delete motion.rowPRBadges[k];
+      });
       ui.activeSetIdx = null;
       motion.openSwipe = null;
       haptic(10);
@@ -2851,8 +3170,10 @@ document.addEventListener('click', async (e) => {
         if (k.endsWith(`:${name}`)) delete ui.hiddenChartEx[k];
       });
       if (ui.chartTooltip?.ex === name) ui.chartTooltip = null;
+      if (state.exNotes?.[name] != null) delete state.exNotes[name];
       ui.extraEx = ui.extraEx.filter((x) => x !== name);
       if (ui.openEx === name) ui.openEx = null;
+      if (ui.openNoteEx === name) ui.openNoteEx = null;
       if (ui.historyEx === name) ui.historyEx = null;
       haptic([12, 20]);
       toast(`Deleted ${name}`);
@@ -2898,8 +3219,13 @@ document.addEventListener('click', async (e) => {
           }
         });
         if (ui.chartTooltip?.ex === oldName) ui.chartTooltip.ex = name;
+        if (state.exNotes?.[oldName] != null) {
+          state.exNotes[name] = state.exNotes[oldName];
+          delete state.exNotes[oldName];
+        }
         ui.extraEx = ui.extraEx.map((x) => (x === oldName ? name : x));
         if (ui.openEx === oldName) ui.openEx = name;
+        if (ui.openNoteEx === oldName) ui.openNoteEx = name;
         if (ui.historyEx === oldName) ui.historyEx = name;
       }
     } else {
@@ -3006,6 +3332,23 @@ document.addEventListener('click', async (e) => {
   if (action === 'chart-mode') {
     ui.chartMode = btn.dataset.mode;
     ui.chartTooltip = null;
+    render();
+    return;
+  }
+  if (action === 'toggle-mg-collapse') {
+    const grp = btn.dataset.group;
+    ui.collapsedGroups[grp] = !ui.collapsedGroups[grp];
+    render();
+    return;
+  }
+  if (action === 'select-chart-ex') {
+    const grp = btn.dataset.group;
+    const ex = btn.dataset.ex;
+    haptic(6);
+    ui.selectedChartEx[grp] = ui.selectedChartEx[grp] === ex ? '' : ex;
+    if (ui.chartTooltip?.group === grp && ui.selectedChartEx[grp] && ui.chartTooltip.ex !== ui.selectedChartEx[grp]) {
+      ui.chartTooltip = null;
+    }
     render();
     return;
   }
@@ -3137,32 +3480,95 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'open-protein') {
     recordModalOrigin(btn);
+    ui.proteinManage = false;
     ui.modal = 'protein';
     render();
     return;
   }
+  if (action === 'toggle-protein-manage') {
+    ui.proteinManage = !ui.proteinManage;
+    render();
+    return;
+  }
+  if (action === 'add-protein-preset') {
+    const name = ($('#preset-name')?.value || '').trim();
+    const g = Math.round(Number($('#preset-g')?.value) || 0);
+    if (!name || g <= 0) return toast('Enter food name and grams');
+    state.protein = state.protein || { target: 150, logs: {}, presets: [...DEFAULT_PROTEIN_PRESETS] };
+    state.protein.presets = Array.isArray(state.protein.presets) ? state.protein.presets : [...DEFAULT_PROTEIN_PRESETS];
+    state.protein.presets.push({ name, g });
+    toast(`Added ${name} (+${g}g)`);
+    await save();
+    return;
+  }
+  if (action === 'del-protein-preset') {
+    state.protein.presets = Array.isArray(state.protein?.presets) ? state.protein.presets : [...DEFAULT_PROTEIN_PRESETS];
+    if (state.protein.presets[idx]) {
+      state.protein.presets.splice(idx, 1);
+      await save();
+    }
+    return;
+  }
+  if (action === 'step-protein-custom') {
+    const inp = $('#protein-custom');
+    if (inp) {
+      const delta = Number(btn.dataset.delta) || 0;
+      inp.value = String(Math.max(1, (Number(inp.value) || 0) + delta));
+    }
+    return;
+  }
   if (action === 'add-protein') {
     haptic(8);
-    const g = Number(btn.dataset.g) || 0;
-    state.protein = state.protein || { target: 150, logs: {} };
-    state.protein.logs[ui.activeDate] = Math.max(0, (state.protein.logs[ui.activeDate] || 0) + g);
+    const g = Math.round(Number(btn.dataset.g) || 0);
+    const label = btn.dataset.label || `${g}g`;
+    const date = today();
+    state.protein = state.protein || { target: 150, logs: {}, presets: [...DEFAULT_PROTEIN_PRESETS] };
+    state.protein.logs[date] = Math.max(0, (state.protein.logs[date] || 0) + g);
+    toast(`+${g}g (${label})`, {
+      actionLabel: 'Undo',
+      duration: 3800,
+      onAction: async () => {
+        state.protein.logs[date] = Math.max(0, (state.protein.logs[date] || 0) - g);
+        if (!state.protein.logs[date]) delete state.protein.logs[date];
+        await save();
+      }
+    });
     await save();
     return;
   }
   if (action === 'add-protein-custom') {
     const inp = $('#protein-custom');
-    const g = Number(inp?.value) || 0;
+    const g = Math.round(Number(inp?.value) || 0);
     if (g <= 0) return toast('Enter grams to add');
     haptic(8);
-    state.protein = state.protein || { target: 150, logs: {} };
-    state.protein.logs[ui.activeDate] = Math.max(0, (state.protein.logs[ui.activeDate] || 0) + g);
+    const date = today();
+    state.protein = state.protein || { target: 150, logs: {}, presets: [...DEFAULT_PROTEIN_PRESETS] };
+    state.protein.logs[date] = Math.max(0, (state.protein.logs[date] || 0) + g);
+    toast(`+${g}g protein logged`, {
+      actionLabel: 'Undo',
+      duration: 3800,
+      onAction: async () => {
+        state.protein.logs[date] = Math.max(0, (state.protein.logs[date] || 0) - g);
+        if (!state.protein.logs[date]) delete state.protein.logs[date];
+        await save();
+      }
+    });
     await save();
     return;
   }
   if (action === 'reset-protein') {
     haptic([12, 20]);
-    if (state.protein?.logs) delete state.protein.logs[ui.activeDate];
-    toast('Protein reset to 0g');
+    const date = today();
+    const prevVal = state.protein?.logs?.[date] || 0;
+    if (state.protein?.logs) delete state.protein.logs[date];
+    toast('Protein reset to 0g', {
+      actionLabel: prevVal > 0 ? 'Undo' : undefined,
+      duration: 3800,
+      onAction: prevVal > 0 ? async () => {
+        state.protein.logs[date] = prevVal;
+        await save();
+      } : undefined
+    });
     await save();
     return;
   }
@@ -3319,8 +3725,10 @@ function importStrongHevyCsv(text) {
     const wKg = isLbs ? Math.round((rawW / KG_TO_LB) * 100) / 100 : rawW;
     const reps = idxR >= 0 ? Math.max(0, Number(cols[idxR]) || 0) : 0;
     const sec = idxSec >= 0 ? Math.max(0, Number(cols[idxSec]) || 0) : 0;
-    const rawType = idxType >= 0 ? (cols[idxType] || '').toLowerCase() : 'working';
-    const setType = SET_TYPES.includes(rawType) ? rawType : 'working';
+    const rawType = idxType >= 0 ? (cols[idxType] || '').toLowerCase() : 'normal';
+    const setType = ['normal', 'working', 'warmup', 'drop', 'dropset', 'failure'].includes(rawType)
+      ? normalizeSetType(rawType)
+      : 'normal';
     const rpeVal = idxRpe >= 0 && cols[idxRpe] !== '' ? Number(cols[idxRpe]) : NaN;
     const rpe = Number.isFinite(rpeVal) && rpeVal >= 1 && rpeVal <= 10 ? rpeVal : null;
     const log = getOrCreateLog(rawDate, canonicalName);
@@ -3407,6 +3815,12 @@ document.addEventListener('input', async (e) => {
     const wrap = e.target.closest('.search-expand');
     if (wrap) wrap.classList.toggle('has-value', Boolean(e.target.value));
   }
+  if (search === 'swap-ex') {
+    ui.swapSearch = e.target.value;
+    const box = $('#swap-list');
+    if (box) box.innerHTML = renderSwapItems();
+    return;
+  }
   if (search === 'ex-picker') {
     ui.exPickerSearch = e.target.value;
     const box = $('#ex-picker-list');
@@ -3456,6 +3870,19 @@ document.addEventListener('input', async (e) => {
     }
   }
 
+  const cueEx = e.target.dataset.exCue;
+  if (cueEx) {
+    const val = e.target.value;
+    state.exNotes = state.exNotes || {};
+    if (val.trim()) state.exNotes[cueEx] = val;
+    else delete state.exNotes[cueEx];
+    const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/(["\\])/g, '\\$1'));
+    const pillBtn = document.querySelector(`[data-action="toggle-ex-note"][data-ex="${escSel(cueEx)}"]`);
+    if (pillBtn) pillBtn.classList.toggle('has-note', Boolean(val.trim()));
+    await DB.set(state);
+    scheduleAutoBackup();
+  }
+
   const noteEx = e.target.dataset.noteEx;
   if (noteEx) {
     const val = e.target.value;
@@ -3490,10 +3917,13 @@ function migrateState(s) {
   if (!s.exOrder) s.exOrder = {};
   if (!s.supersets) s.supersets = {};
   if (!s.hiddenEx) s.hiddenEx = {};
+  if (!s.exNotes || typeof s.exNotes !== 'object') s.exNotes = {};
+  if (!s.swappedEx || typeof s.swappedEx !== 'object') s.swappedEx = {};
   if (!s.dayTags) s.dayTags = {};
-  if (!s.protein || typeof s.protein !== 'object') s.protein = { target: 150, logs: {} };
+  if (!s.protein || typeof s.protein !== 'object') s.protein = { target: 150, logs: {}, presets: DEFAULT_PROTEIN_PRESETS.map((p) => ({ ...p })) };
   if (!(Number(s.protein.target) > 0)) s.protein.target = 150;
   if (!s.protein.logs || typeof s.protein.logs !== 'object') s.protein.logs = {};
+  if (!Array.isArray(s.protein.presets)) s.protein.presets = DEFAULT_PROTEIN_PRESETS.map((p) => ({ ...p }));
   if (!s.cloudSync || typeof s.cloudSync !== 'object') s.cloudSync = { url: '' };
   s.logs = s.logs.filter((l) => l && typeof l.d === 'string' && typeof l.ex === 'string').map((l) => ({
     ...l,
@@ -3829,8 +4259,10 @@ function setupFluidInteractions() {
         exOrder: {},
         supersets: {},
         hiddenEx: {},
+        exNotes: {},
+        swappedEx: {},
         dayTags: {},
-        protein: { target: 150, logs: {} },
+        protein: { target: 150, logs: {}, presets: DEFAULT_PROTEIN_PRESETS.map((p) => ({ ...p })) },
         cloudSync: { url: '' },
         sp: defaultSplits(),
         ex: Object.entries(DEFAULT_EXERCISES).flatMap(([m, s]) =>
