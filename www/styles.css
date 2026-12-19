@@ -38,18 +38,32 @@
   -webkit-tap-highlight-color: transparent;
 }
 
+html,
+body {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+}
+
 body {
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.45;
-  padding: 0 0 calc(84px + env(safe-area-inset-bottom));
-  min-height: 100vh;
+  overscroll-behavior: none;
 }
 
-body:has(#rest-timer:not([hidden])) {
-  padding-bottom: calc(156px + env(safe-area-inset-bottom));
+.app-shell {
+  position: relative;
+  height: 100dvh;
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
 }
 
 .num,
@@ -60,12 +74,14 @@ input[type="number"],
 }
 
 header {
+  flex-shrink: 0;
+  width: 100%;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: calc(14px + env(safe-area-inset-top)) 16px 10px;
-  max-width: 600px;
-  margin: 0 auto;
+  padding: calc(14px + env(safe-area-inset-top)) max(16px, calc((100% - 600px) / 2 + 16px)) 10px;
+  background: var(--bg);
+  z-index: 8;
 }
 
 .brand {
@@ -96,10 +112,49 @@ h3 {
   margin: 14px 0 8px;
 }
 
-main {
-  padding: 0 16px;
-  max-width: 600px;
-  margin: 0 auto;
+main,
+main#app.tab-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.tab-track {
+  display: flex;
+  height: 100%;
+  width: 100%;
+  transform: translate3d(0%, 0, 0);
+  transition: transform 0.3s var(--ease-spring);
+  will-change: transform;
+}
+
+.tab-track.is-dragging {
+  transition: none;
+}
+
+.tab-panel {
+  flex: 0 0 100%;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  box-sizing: border-box;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  overscroll-behavior-x: none;
+  padding: 0 max(16px, calc((100% - 600px) / 2 + 16px)) 80px;
+}
+
+.app-shell:has(#rest-timer:not([hidden])) .tab-panel {
+  padding-bottom: 152px;
 }
 
 .card {
@@ -457,14 +512,13 @@ textarea {
 
 /* Bottom Navigation */
 nav#nav {
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
+  position: relative;
+  flex-shrink: 0;
+  width: 100%;
   display: flex;
   background: var(--surface);
   border-top: 1px solid var(--border);
-  padding-bottom: env(safe-area-inset-bottom);
+  padding: 0 max(0px, calc((100% - 600px) / 2)) env(safe-area-inset-bottom);
   z-index: 4;
 }
 
@@ -490,7 +544,7 @@ nav#nav button.active {
 
 /* Floating Rest Timer Pill */
 #rest-timer {
-  position: fixed;
+  position: absolute;
   left: 12px;
   right: 12px;
   bottom: calc(68px + env(safe-area-inset-bottom));
@@ -892,8 +946,8 @@ svg text {
 }
 
 .protein-fab {
-  position: fixed;
-  right: 14px;
+  position: absolute;
+  right: max(14px, calc((100% - 600px) / 2 + 14px));
   bottom: calc(74px + env(safe-area-inset-bottom));
   z-index: 5;
   padding: 9px 13px;
@@ -907,7 +961,7 @@ svg text {
   transition: bottom 0.2s ease;
 }
 
-body:has(#rest-timer:not([hidden])) .protein-fab {
+.app-shell:has(#rest-timer:not([hidden])) .protein-fab {
   bottom: calc(156px + env(safe-area-inset-bottom));
 }
 
@@ -989,11 +1043,9 @@ body:has(#rest-timer:not([hidden])) .protein-fab {
   --ease-exit: cubic-bezier(0.32, 0, 0.67, 0);
 }
 
-/* Sticky translucent header when scrolled */
+/* Pinned translucent header when active panel is scrolled */
 header {
-  position: sticky;
-  top: 0;
-  z-index: 8;
+  position: relative;
   transition: background-color 0.2s ease, backdrop-filter 0.2s ease, border-color 0.2s ease, padding 0.2s ease;
   border-bottom: 1px solid transparent;
 }
@@ -1028,6 +1080,7 @@ header.scrolled {
 
 html.theme-fade,
 html.theme-fade body,
+html.theme-fade .app-shell,
 html.theme-fade .card,
 html.theme-fade .ex-card,
 html.theme-fade nav#nav,
@@ -1036,30 +1089,6 @@ html.theme-fade button,
 html.theme-fade input,
 html.theme-fade select {
   transition: background-color 0.32s var(--ease-snappy), color 0.26s ease, border-color 0.26s ease !important;
-}
-
-/* Main tab swipe container */
-main#app {
-  will-change: transform, opacity;
-  overflow-x: clip;
-}
-
-main#app.tab-enter-right {
-  animation: tabEnterRight 0.28s var(--ease-spring) both;
-}
-
-main#app.tab-enter-left {
-  animation: tabEnterLeft 0.28s var(--ease-spring) both;
-}
-
-@keyframes tabEnterRight {
-  from { opacity: 0.4; transform: translate3d(28px, 0, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-
-@keyframes tabEnterLeft {
-  from { opacity: 0.4; transform: translate3d(-28px, 0, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
 /* Bottom Nav + Tab Pill Glide */

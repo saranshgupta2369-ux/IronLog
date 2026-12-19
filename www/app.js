@@ -383,16 +383,81 @@ function toggleThemeWithWipe(triggerEl) {
   }
 }
 
-function switchTab(nextTab, animate = true) {
-  if (!TAB_ORDER.includes(nextTab) || nextTab === ui.tab) return;
-  const oldIdx = TAB_ORDER.indexOf(ui.tab);
-  const newIdx = TAB_ORDER.indexOf(nextTab);
-  motion.tabDir = animate ? (newIdx > oldIdx ? 'right' : 'left') : null;
+const getTabPanel = (tabName = ui.tab) => document.querySelector(`[data-tab-panel="${tabName}"]`);
+
+function syncTabTrack(animate = true, dragPx = 0) {
+  const track = $('#tab-track');
+  const appEl = $('#app');
+  if (appEl && appEl.scrollLeft !== 0) appEl.scrollLeft = 0;
+  if (!track) return;
+  const idx = Math.max(0, TAB_ORDER.indexOf(ui.tab));
+  if (!animate) {
+    track.classList.add('is-dragging');
+  } else {
+    track.classList.remove('is-dragging');
+  }
+  track.style.transform = dragPx
+    ? `translate3d(calc(${-idx * 100}% + ${Math.round(dragPx)}px), 0, 0)`
+    : `translate3d(${-idx * 100}%, 0, 0)`;
+}
+
+function syncPanelA11y() {
+  TAB_ORDER.forEach((tab) => {
+    const panel = getTabPanel(tab);
+    if (!panel) return;
+    const isActive = tab === ui.tab;
+    panel.setAttribute('aria-hidden', isActive ? 'false' : 'true');
+    if (isActive) panel.removeAttribute('inert');
+    else panel.setAttribute('inert', '');
+    if (panel.scrollLeft !== 0) panel.scrollLeft = 0;
+  });
+}
+
+function syncHeaderScrollState() {
+  const header = $('header');
+  const panel = getTabPanel(ui.tab);
+  if (header) header.classList.toggle('scrolled', Boolean(panel && panel.scrollTop > 10));
+}
+
+function switchTab(nextTab, animate = true, needsRender = false) {
+  if (!TAB_ORDER.includes(nextTab)) return;
+  if (nextTab === ui.tab && !needsRender) {
+    syncTabTrack(animate, 0);
+    return;
+  }
+  if (motion.openSwipe) {
+    const sc = motion.openSwipe.querySelector('.swipe-content');
+    if (sc) sc.style.transform = '';
+    motion.openSwipe.classList.remove('is-open');
+    motion.openSwipe = null;
+  }
   ui.tab = nextTab;
-  ui.openEx = null;
-  motion.openSwipe = null;
   haptic(8);
-  render(true);
+
+  const nextPanel = getTabPanel(nextTab);
+  if (needsRender || !nextPanel) {
+    render(true, animate);
+    return;
+  }
+
+  // Always start newly switched tab at top and exact x=0 boundary
+  nextPanel.scrollTop = 0;
+  nextPanel.scrollLeft = 0;
+  const appEl = $('#app');
+  if (appEl) appEl.scrollLeft = 0;
+
+  // Update active nav state without full DOM rebuild so swipe glide stays silky smooth
+  const nav = $('#nav');
+  if (nav) {
+    nav.querySelectorAll('button[data-tab]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === nextTab);
+    });
+  }
+  syncPanelA11y();
+  syncTabTrack(animate, 0);
+  syncHeaderScrollState();
+  syncSessionTicker();
+  syncGlideIndicators();
 }
 
 function renderSearchExpand(key, placeholder, value) {
@@ -625,7 +690,7 @@ function setupAndroidBackButton() {
       closeModalSmooth();
       return;
     }
-    if (ui.openEx) {
+    if (ui.tab === 'workout' && ui.openEx) {
       ui.openEx = null;
       render();
       return;
@@ -2011,8 +2076,7 @@ const NAV_ITEMS = [
   ['settings', 'Settings', '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>']
 ];
 
-function render(resetScroll = false) {
-  const scrollY = resetScroll ? 0 : window.scrollY;
+function render(resetScroll = false, animateTab = false) {
   document.documentElement.classList.toggle('light', state.theme === 'light');
 
   const views = {
@@ -2023,15 +2087,23 @@ function render(resetScroll = false) {
     settings: viewSettings
   };
 
-  const appEl = $('#app');
-  appEl.innerHTML = views[ui.tab]();
-  if (motion.tabDir) {
-    const cls = motion.tabDir === 'right' ? 'tab-enter-right' : 'tab-enter-left';
-    appEl.classList.remove('tab-enter-right', 'tab-enter-left');
-    void appEl.offsetWidth;
-    appEl.classList.add(cls);
-    appEl.addEventListener('animationend', () => appEl.classList.remove(cls), { once: true });
-    motion.tabDir = null;
+  const track = $('#tab-track');
+  if (track) {
+    const prevScrolls = {};
+    TAB_ORDER.forEach((tab) => {
+      const panel = getTabPanel(tab);
+      if (panel) {
+        prevScrolls[tab] = (resetScroll && tab === ui.tab) ? 0 : panel.scrollTop;
+        panel.innerHTML = views[tab]();
+        panel.scrollLeft = 0;
+        panel.scrollTop = prevScrolls[tab];
+      }
+    });
+    syncPanelA11y();
+    syncTabTrack(animateTab, 0);
+  } else {
+    const appEl = $('#app');
+    if (appEl) appEl.innerHTML = views[ui.tab]();
   }
 
   const modalEl = $('#modal');
@@ -2082,8 +2154,11 @@ function render(resetScroll = false) {
   updateWakeButton();
   syncStatusBar();
   syncSessionTicker();
+  syncHeaderScrollState();
   syncGlideIndicators();
-  window.scrollTo(0, scrollY);
+  const appEl = $('#app');
+  if (appEl && appEl.scrollLeft !== 0) appEl.scrollLeft = 0;
+  if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
 }
 
 let lastStatusBarTheme = null;
@@ -2670,7 +2745,7 @@ document.addEventListener('click', async (e) => {
     ui.extraEx = [];
     ui.openEx = null;
     ui.activeSetIdx = null;
-    switchTab('workout', true);
+    switchTab('workout', true, true);
     return;
   }
   if (action === 'open-ex-picker') {
@@ -3422,17 +3497,26 @@ function migrateState(s) {
 }
 
 function setupFluidInteractions() {
-  // 1. Header translucent blur on scroll
-  const header = $('header');
-  const syncHeaderScroll = () => {
-    if (header) header.classList.toggle('scrolled', window.scrollY > 10);
-  };
-  window.addEventListener('scroll', syncHeaderScroll, { passive: true });
-  syncHeaderScroll();
+  // 1. Header translucent blur on active panel scroll + clamp horizontal drift
+  document.addEventListener('scroll', (e) => {
+    const target = e.target;
+    if (target === $('#app')) {
+      if (target.scrollLeft !== 0) target.scrollLeft = 0;
+      return;
+    }
+    if (target?.classList?.contains('tab-panel')) {
+      if (target.scrollLeft !== 0) target.scrollLeft = 0;
+      if (target.dataset.tabPanel === ui.tab) syncHeaderScrollState();
+    }
+  }, { passive: true, capture: true });
+  syncHeaderScrollState();
 
-  // Keep glide indicators aligned on orientation/window resize
+  // Keep glide indicators and tab track snapped on orientation/window resize
   window.addEventListener('resize', () => {
-    requestAnimationFrame(() => syncGlideIndicators());
+    requestAnimationFrame(() => {
+      syncTabTrack(false, 0);
+      syncGlideIndicators();
+    });
   }, { passive: true });
 
   // 2. Keyboard QoL: Escape closes modal, Enter submits custom protein
@@ -3603,9 +3687,10 @@ function setupFluidInteractions() {
       }
     }
 
-    // Priority B: Swipe to Change Tabs (skip horizontal scrollers, inputs, charts, modals, drag handles)
+    // Priority B: Swipe to Change Tabs (only inside active .tab-panel)
     if (ui.modal) return;
-    if (!e.target.closest('#app')) return;
+    const panel = e.target.closest('.tab-panel');
+    if (!panel || panel.dataset.tabPanel !== ui.tab) return;
     if (e.target.closest('.pill-bar, .swipe-row, .drag-handle, [data-hold], input, select, textarea, svg, .plate-visual')) return;
     tabSwipe = {
       startX: t.clientX,
@@ -3647,12 +3732,9 @@ function setupFluidInteractions() {
       if (tabSwipe.locked !== 'x') return;
       const curIdx = TAB_ORDER.indexOf(ui.tab);
       const atEdge = (curIdx === 0 && dx > 0) || (curIdx === TAB_ORDER.length - 1 && dx < 0);
-      tabSwipe.dx = atEdge ? dx * 0.22 : Math.max(-110, Math.min(110, dx * 0.55));
-      const appEl = $('#app');
-      if (appEl) {
-        appEl.style.transition = 'none';
-        appEl.style.transform = `translate3d(${tabSwipe.dx}px, 0, 0)`;
-      }
+      const viewportW = $('#app')?.clientWidth || window.innerWidth || 360;
+      tabSwipe.dx = atEdge ? dx * 0.22 : Math.max(-viewportW, Math.min(viewportW, dx));
+      syncTabTrack(false, tabSwipe.dx);
     }
   }, { passive: true });
 
@@ -3678,29 +3760,35 @@ function setupFluidInteractions() {
 
     if (tabSwipe) {
       const { dx, locked, startTime } = tabSwipe;
-      const appEl = $('#app');
-      if (appEl) {
-        appEl.style.transition = '';
-        appEl.style.transform = '';
-      }
+      tabSwipe = null;
       if (locked === 'x') {
         const dt = Math.max(1, Date.now() - startTime);
-        const fast = Math.abs(dx) > 26 && Math.abs(dx) / dt > 0.22;
-        const far = Math.abs(dx) > 46;
+        const viewportW = $('#app')?.clientWidth || window.innerWidth || 360;
+        const fast = Math.abs(dx) > 36 && Math.abs(dx) / dt > 0.35;
+        const far = Math.abs(dx) > viewportW * 0.22;
         const curIdx = TAB_ORDER.indexOf(ui.tab);
         if ((far || fast) && dx < 0 && curIdx < TAB_ORDER.length - 1) {
-          motion.skipClickUntil = Date.now() + 160;
+          motion.skipClickUntil = Date.now() + 180;
           switchTab(TAB_ORDER[curIdx + 1], true);
-        } else if ((far || fast) && dx > 0 && curIdx > 0) {
-          motion.skipClickUntil = Date.now() + 160;
+          return;
+        }
+        if ((far || fast) && dx > 0 && curIdx > 0) {
+          motion.skipClickUntil = Date.now() + 180;
           switchTab(TAB_ORDER[curIdx - 1], true);
+          return;
         }
       }
-      tabSwipe = null;
+      syncTabTrack(true, 0);
     }
   };
   document.addEventListener('touchend', endTouch, { passive: true });
   document.addEventListener('touchcancel', endTouch, { passive: true });
+  window.addEventListener('blur', () => {
+    if (tabSwipe) {
+      tabSwipe = null;
+      syncTabTrack(true, 0);
+    }
+  });
 }
 
 (async () => {
@@ -3739,9 +3827,9 @@ function setupFluidInteractions() {
     await syncWakeLock();
     render();
   } catch (err) {
-    const appEl = $('#app');
-    if (appEl) {
-      appEl.innerHTML = `<div class="card" style="margin-top:24px"><h2 style="margin-top:0">Storage Error</h2><p class="muted">Could not open IronLog database (${esc(err?.message || 'unknown error')}). Please restart the app.</p></div>`;
+    const target = getTabPanel('workout') || $('#app');
+    if (target) {
+      target.innerHTML = `<div class="card" style="margin-top:24px"><h2 style="margin-top:0">Storage Error</h2><p class="muted">Could not open IronLog database (${esc(err?.message || 'unknown error')}). Please restart the app.</p></div>`;
     }
   }
 })();

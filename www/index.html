@@ -8,36 +8,46 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <h1>IronLog</h1>
-    </div>
-    <div class="header-actions">
-      <button class="icon-btn ghost" data-action="open-plate-calc" aria-label="Plate calculator" title="Plate calculator">⚖</button>
-      <button class="icon-btn ghost" id="wake-btn" data-action="toggle-wake" aria-label="Keep screen awake" title="Keep screen awake">☀</button>
-      <button class="icon-btn ghost" data-action="toggle-theme" aria-label="Toggle theme" title="Toggle theme">◐</button>
-    </div>
-  </header>
+  <div class="app-shell">
+    <header>
+      <div class="brand">
+        <h1>IronLog</h1>
+      </div>
+      <div class="header-actions">
+        <button class="icon-btn ghost" data-action="open-plate-calc" aria-label="Plate calculator" title="Plate calculator">⚖</button>
+        <button class="icon-btn ghost" id="wake-btn" data-action="toggle-wake" aria-label="Keep screen awake" title="Keep screen awake">☀</button>
+        <button class="icon-btn ghost" data-action="toggle-theme" aria-label="Toggle theme" title="Toggle theme">◐</button>
+      </div>
+    </header>
 
-  <main id="app"></main>
+    <main id="app" class="tab-viewport">
+      <div id="tab-track" class="tab-track">
+        <section class="tab-panel" data-tab-panel="workout" aria-label="Workout"></section>
+        <section class="tab-panel" data-tab-panel="history" aria-label="History"></section>
+        <section class="tab-panel" data-tab-panel="splits" aria-label="Splits"></section>
+        <section class="tab-panel" data-tab-panel="progress" aria-label="Progress"></section>
+        <section class="tab-panel" data-tab-panel="settings" aria-label="Settings"></section>
+      </div>
+    </main>
 
-  <div id="rest-timer" hidden>
-    <div class="rt-top">
-      <span class="timer-time" id="rt-time">Rest 01:30</span>
-      <div class="rt-actions">
-        <button data-action="rt-minus">-15s</button>
-        <button data-action="rt-pause" id="rt-pause-btn">Pause</button>
-        <button data-action="rt-plus">+30s</button>
-        <button class="primary" data-action="rt-skip">Skip</button>
+    <div id="rest-timer" hidden>
+      <div class="rt-top">
+        <span class="timer-time" id="rt-time">Rest 01:30</span>
+        <div class="rt-actions">
+          <button data-action="rt-minus">-15s</button>
+          <button data-action="rt-pause" id="rt-pause-btn">Pause</button>
+          <button data-action="rt-plus">+30s</button>
+          <button class="primary" data-action="rt-skip">Skip</button>
+        </div>
+      </div>
+      <div class="rt-bar-wrap">
+        <div class="rt-bar" id="rt-bar" style="width:100%"></div>
       </div>
     </div>
-    <div class="rt-bar-wrap">
-      <div class="rt-bar" id="rt-bar" style="width:100%"></div>
-    </div>
-  </div>
 
-  <div id="protein-bubble"></div>
-  <nav id="nav"></nav>
+    <div id="protein-bubble"></div>
+    <nav id="nav"></nav>
+  </div>
   <div id="modal"></div>
 </body>
 </html>
