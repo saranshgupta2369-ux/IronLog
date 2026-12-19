@@ -174,7 +174,8 @@ const ui = {
   editSplitIdx: null,
   editExIdx: null,
   calMonth: today().slice(0, 7),
-  selectedHistoryDate: today()
+  selectedHistoryDate: today(),
+  navBadges: {} // e.g. { settings: true } for dot or { progress: 2 } for count pill
 };
 
 const timer = {
@@ -473,19 +474,19 @@ function renderSearchExpand(key, placeholder, value) {
 }
 
 function syncGlideIndicators() {
-  // Bottom Nav Glide
-  const nav = $('#nav');
-  if (nav) {
-    let glide = nav.querySelector('.nav-glide');
+  // Floating Dock Active Pill Glide (inside .dock-pill only)
+  const dockPill = document.querySelector('#nav .dock-pill');
+  if (dockPill) {
+    let glide = dockPill.querySelector('.nav-glide');
     if (!glide) {
       glide = document.createElement('div');
       glide.className = 'nav-glide';
-      nav.prepend(glide);
+      dockPill.prepend(glide);
     }
-    const activeBtn = nav.querySelector('button.active');
+    const activeBtn = dockPill.querySelector('button.dock-btn.active');
     if (activeBtn) {
-      const targetX = activeBtn.offsetLeft + 4;
-      const targetW = Math.max(0, activeBtn.offsetWidth - 8);
+      const targetX = activeBtn.offsetLeft;
+      const targetW = activeBtn.offsetWidth;
       if (motion.navRect && (motion.navRect.x !== targetX || motion.navRect.w !== targetW)) {
         glide.style.transition = 'none';
         glide.style.transform = `translate3d(${motion.navRect.x}px, 0, 0)`;
@@ -493,9 +494,13 @@ function syncGlideIndicators() {
         void glide.offsetWidth;
         glide.style.transition = '';
       }
+      glide.style.opacity = '1';
       glide.style.transform = `translate3d(${targetX}px, 0, 0)`;
       glide.style.width = `${targetW}px`;
       motion.navRect = { x: targetX, w: targetW };
+    } else {
+      glide.style.opacity = '0';
+      motion.navRect = null;
     }
   }
 
@@ -2069,12 +2074,19 @@ function viewModal() {
 }
 
 const NAV_ITEMS = [
-  ['workout', 'Workout', '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5v11M17.5 6.5v11M3 9v6M21 9v6M6.5 12h11"/></svg>'],
-  ['history', 'History', '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>'],
-  ['splits', 'Splits', '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>'],
-  ['progress', 'Progress', '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>'],
-  ['settings', 'Settings', '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>']
+  ['workout', 'Workout', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5v11M17.5 6.5v11M3 9v6M21 9v6M6.5 12h11"/></svg>'],
+  ['history', 'History', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>'],
+  ['splits', 'Splits', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>'],
+  ['progress', 'Progress', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>'],
+  ['settings', 'Settings', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>']
 ];
+
+function renderNavBadge(key) {
+  const badge = ui.navBadges?.[key];
+  if (!badge) return '';
+  if (badge === true) return '<span class="nav-badge" aria-hidden="true"></span>';
+  return `<span class="nav-badge is-count" aria-hidden="true">${esc(badge)}</span>`;
+}
 
 function render(resetScroll = false, animateTab = false) {
   document.documentElement.classList.toggle('light', state.theme === 'light');
@@ -2139,9 +2151,17 @@ function render(resetScroll = false, animateTab = false) {
       <span class="num">${pToday}/${pTarget}g</span>
     </button>
   `;
-  $('#nav').innerHTML = NAV_ITEMS.map(([key, label, icon]) =>
-    `<button data-action="tab" data-tab="${key}" class="${ui.tab === key ? 'active' : ''}">${icon}<span>${label}</span></button>`
-  ).join('');
+  const dockItems = NAV_ITEMS.slice(0, 4);
+  const [settingsKey, settingsLabel, settingsIcon] = NAV_ITEMS[4];
+  $('#nav').innerHTML = `
+    <div class="dock-pill">
+      <div class="nav-glide"></div>
+      ${dockItems.map(([key, label, icon]) =>
+        `<button data-action="tab" data-tab="${key}" class="dock-btn ${ui.tab === key ? 'active' : ''}" aria-label="${label}" title="${label}">${icon}${renderNavBadge(key)}</button>`
+      ).join('')}
+    </div>
+    <button data-action="tab" data-tab="${settingsKey}" class="dock-circle-btn ${ui.tab === settingsKey ? 'active' : ''}" aria-label="${settingsLabel}" title="${settingsLabel}">${settingsIcon}${renderNavBadge(settingsKey)}</button>
+  `;
 
   if (motion.squashAction) {
     const target = document.querySelector(motion.squashAction);
