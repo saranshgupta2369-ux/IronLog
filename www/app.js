@@ -308,17 +308,16 @@ async function runWithBtnProgress(btn, fn, doneLabel = 'Done') {
 }
 
 function toggleThemeWithWipe(triggerEl) {
-  const apply = async () => {
+  const applySync = () => {
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.classList.toggle('light', state.theme === 'light');
     syncStatusBar();
-    await DB.set(state);
-    scheduleAutoBackup();
     render();
+    DB.set(state).then(() => scheduleAutoBackup());
   };
 
   if (prefersReducedMotion()) {
-    apply();
+    applySync();
     return;
   }
 
@@ -331,7 +330,7 @@ function toggleThemeWithWipe(triggerEl) {
   );
 
   if (document.startViewTransition) {
-    const transition = document.startViewTransition(() => apply());
+    const transition = document.startViewTransition(() => applySync());
     transition.ready.then(() => {
       document.documentElement.animate(
         { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${endRadius}px at ${x}px ${y}px)`] },
@@ -340,9 +339,8 @@ function toggleThemeWithWipe(triggerEl) {
     }).catch(() => {});
   } else {
     document.documentElement.classList.add('theme-fade');
-    apply().finally(() => {
-      setTimeout(() => document.documentElement.classList.remove('theme-fade'), 360);
-    });
+    applySync();
+    setTimeout(() => document.documentElement.classList.remove('theme-fade'), 360);
   }
 }
 
@@ -1251,11 +1249,11 @@ function viewSplits() {
       <button class="ghost sm fixed" data-action="open-new-ex">+ New</button>
     </div>
     <div class="row" style="margin-top:8px">
-      ${renderSearchExpand('ex-lib', 'Search exercises...', ui.exLibSearch)}
-      <select class="fixed" style="width:125px" data-change="ex-lib-muscle">
+      <select data-change="ex-lib-muscle">
         <option value="ALL">All Muscles</option>
         ${[...MUSCLES, 'Deadlift'].map((m) => `<option value="${m}" ${ui.exLibMuscle === m ? 'selected' : ''}>${m}</option>`).join('')}
       </select>
+      ${renderSearchExpand('ex-lib', 'Search exercises...', ui.exLibSearch)}
     </div>
     <div class="card" id="ex-lib-list" style="margin-top:8px">
       ${renderExLibraryRows()}
@@ -1592,10 +1590,10 @@ function viewProgress() {
           <input id="bl-date" type="date" value="${today()}" max="${today()}">
           <input id="bl-weight" type="number" inputmode="decimal" step="0.1" placeholder="Weight (${u})">
         </div>
-        <div class="row" style="margin-bottom:8px">
-          <input id="bl-waist" type="number" inputmode="decimal" step="0.5" placeholder="Waist (cm)">
-          <input id="bl-chest" type="number" inputmode="decimal" step="0.5" placeholder="Chest (cm)">
-          <input id="bl-arms" type="number" inputmode="decimal" step="0.5" placeholder="Arms (cm)">
+        <div class="row body-measure-row" style="margin-bottom:8px">
+          <input id="bl-waist" type="number" inputmode="decimal" step="0.5" placeholder="Waist cm">
+          <input id="bl-chest" type="number" inputmode="decimal" step="0.5" placeholder="Chest cm">
+          <input id="bl-arms" type="number" inputmode="decimal" step="0.5" placeholder="Arms cm">
         </div>
         <div class="row">
           <input id="bl-note" type="text" placeholder="Note (optional)">
@@ -1655,7 +1653,7 @@ function viewSettings() {
     <div class="card">
       <div class="row">
         <div><b>Weight Unit</b><div class="muted">Used for logging & charts</div></div>
-        <div class="row fixed" style="width:130px">
+        <div class="row fixed" style="width:auto;gap:6px">
           <button class="sm ${state.unit === 'kg' ? 'active' : 'ghost'}" data-action="set-unit" data-unit="kg">kg</button>
           <button class="sm ${state.unit === 'lbs' ? 'active' : 'ghost'}" data-action="set-unit" data-unit="lbs">lbs</button>
         </div>
@@ -1784,10 +1782,10 @@ function viewModal() {
         <div class="modal-card">
           <div class="row" style="margin-bottom:10px">
             <h2 style="margin:0">Add Exercise</h2>
+            ${renderSearchExpand('ex-picker', 'Search...', ui.exPickerSearch)}
             <button class="ghost sm fixed" data-action="open-new-ex">+ New</button>
           </div>
-          ${renderSearchExpand('ex-picker', 'Search by name or muscle...', ui.exPickerSearch)}
-          <div class="pill-bar" data-glide-id="picker-muscle" style="margin:8px 0">
+          <div class="pill-bar" data-glide-id="picker-muscle" style="margin:4px 0 8px">
             <button class="pill ${ui.exPickerMuscle === 'ALL' ? 'active' : ''}" data-action="picker-muscle" data-m="ALL">All</button>
             ${[...MUSCLES, 'Deadlift'].map((m) => `<button class="pill ${ui.exPickerMuscle === m ? 'active' : ''}" data-action="picker-muscle" data-m="${m}">${m}</button>`).join('')}
           </div>
@@ -1973,6 +1971,7 @@ function render(resetScroll = false) {
     appEl.classList.remove('tab-enter-right', 'tab-enter-left');
     void appEl.offsetWidth;
     appEl.classList.add(cls);
+    appEl.addEventListener('animationend', () => appEl.classList.remove(cls), { once: true });
     motion.tabDir = null;
   }
 
@@ -2007,7 +2006,7 @@ function render(resetScroll = false) {
   updateWakeButton();
   syncStatusBar();
   syncSessionTicker();
-  requestAnimationFrame(() => syncGlideIndicators());
+  syncGlideIndicators();
   window.scrollTo(0, scrollY);
 }
 
@@ -3209,6 +3208,9 @@ function setupFluidInteractions() {
       target.dataset.holdConfirmed = '1';
       target.click();
     }, HOLD_MS);
+  });
+  document.addEventListener('contextmenu', (e) => {
+    if (e.target.closest('[data-hold]')) e.preventDefault();
   });
   document.addEventListener('pointerup', cancelHold);
   document.addEventListener('pointercancel', cancelHold);

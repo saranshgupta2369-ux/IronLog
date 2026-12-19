@@ -326,6 +326,8 @@ textarea {
   border-radius: 999px;
   background: var(--surface-elevated);
   color: var(--muted);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .ex-badge.has-sets {
@@ -376,7 +378,7 @@ textarea {
   border-radius: 7px;
 }
 
-.set-row.done {
+.set-row.done > *:not(.check-btn) {
   opacity: 0.72;
 }
 
@@ -648,12 +650,13 @@ svg text {
 }
 
 .set-row.target-row {
-  background: rgba(255, 255, 255, 0.025);
-  border-radius: 8px;
+  background: linear-gradient(rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.035)), var(--surface);
+  box-shadow: inset 2px 0 0 var(--accent);
+  border-radius: 0;
 }
 
 :root.light .set-row.target-row {
-  background: rgba(17, 20, 24, 0.03);
+  background: linear-gradient(rgba(17, 20, 24, 0.04), rgba(17, 20, 24, 0.04)), var(--surface);
 }
 
 .rpe-btn {
@@ -1232,6 +1235,18 @@ nav#nav button.active svg {
 }
 
 /* Search Expand */
+.row > .search-expand {
+  flex: 0 0 40px;
+}
+
+.row > .search-expand.is-open {
+  flex: 1 1 auto;
+}
+
+.row:has(> .search-expand.is-open) > h2 {
+  display: none;
+}
+
 .search-expand {
   display: flex;
   align-items: center;
@@ -1362,6 +1377,11 @@ nav#nav button.active svg {
   align-items: stretch;
 }
 
+.ex-header-wrap .ex-header {
+  flex: 1;
+  min-width: 0;
+}
+
 .drag-handle {
   width: 32px;
   flex: none;
@@ -1419,6 +1439,14 @@ nav#nav button.active svg {
   display: flex;
   align-items: stretch;
   z-index: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.swipe-row.is-swiping .swipe-actions,
+.swipe-row.is-open .swipe-actions {
+  visibility: visible;
+  pointer-events: auto;
 }
 
 .swipe-act-btn {
@@ -1445,7 +1473,8 @@ nav#nav button.active svg {
 .swipe-content {
   position: relative;
   z-index: 1;
-  background: var(--surface);
+  background-color: var(--surface);
+  opacity: 1;
   transition: transform 0.28s var(--ease-spring);
   touch-action: pan-y;
 }
@@ -1461,6 +1490,12 @@ nav#nav button.active svg {
 
 .swipe-row.body-swipe .swipe-content {
   padding: 7px 0;
+}
+
+/* Body log compact measurement inputs */
+.body-measure-row input {
+  padding: 9px 8px;
+  font-size: 13px;
 }
 
 /* Delete Collapse */
