@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0d0f12;
   --surface: #16191f;
   --surface-elevated: #1d2129;
@@ -16,6 +17,7 @@
 }
 
 :root.light {
+  color-scheme: light;
   --bg: #f4f5f7;
   --surface: #ffffff;
   --surface-elevated: #eef0f4;
@@ -42,8 +44,12 @@ body {
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.45;
-  padding: env(safe-area-inset-top) 0 calc(84px + env(safe-area-inset-bottom));
+  padding: 0 0 calc(84px + env(safe-area-inset-bottom));
   min-height: 100vh;
+}
+
+body:has(#rest-timer:not([hidden])) {
+  padding-bottom: calc(156px + env(safe-area-inset-bottom));
 }
 
 .num,
@@ -57,7 +63,7 @@ header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 14px 16px 10px;
+  padding: calc(14px + env(safe-area-inset-top)) 16px 10px;
   max-width: 600px;
   margin: 0 auto;
 }
@@ -186,6 +192,10 @@ button:disabled {
   border-radius: 12px;
   padding: 10px 12px;
   margin-bottom: 10px;
+}
+
+.session-bar .row {
+  flex-wrap: wrap;
 }
 
 .ex-card.superset {
@@ -360,6 +370,10 @@ textarea {
   font-size: 12px;
 }
 
+.set-grid > * {
+  min-width: 0;
+}
+
 .set-grid.head {
   color: var(--muted);
   font-weight: 600;
@@ -368,6 +382,13 @@ textarea {
   letter-spacing: 0.04em;
   border-bottom: 1px solid var(--border);
   padding-bottom: 6px;
+}
+
+.set-grid.head > span:nth-child(3),
+.set-grid.head > span:nth-child(4),
+.set-grid.head > span:nth-child(5),
+.set-grid.head > span:nth-child(6) {
+  text-align: center;
 }
 
 .set-grid input,
@@ -487,18 +508,33 @@ nav#nav button.active {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.rt-time,
+.timer-time {
+  white-space: nowrap;
 }
 
 .rt-actions {
   display: flex;
-  gap: 6px;
+  gap: 5px;
+  flex-wrap: nowrap;
 }
 
 .rt-actions button {
-  padding: 5px 9px;
+  padding: 5px 8px;
   font-size: 12px;
   border-radius: 8px;
+  white-space: nowrap;
+}
+
+@media (max-width: 390px) {
+  .rt-actions button {
+    padding: 5px 7px;
+    font-size: 11px;
+  }
 }
 
 .rt-bar-wrap {
@@ -651,7 +687,7 @@ svg text {
 
 .set-row.target-row {
   background: linear-gradient(rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.035)), var(--surface);
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
   border-radius: 0;
 }
 
@@ -881,6 +917,10 @@ body:has(#rest-timer:not([hidden])) .protein-fab {
   color: #0d0f12;
 }
 
+:root.light .protein-fab.done {
+  color: #ffffff;
+}
+
 .muscle-chart-card {
   position: relative;
 }
@@ -963,7 +1003,7 @@ header.scrolled {
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border-bottom-color: var(--border);
-  padding-top: 10px;
+  padding-top: calc(10px + env(safe-area-inset-top));
   padding-bottom: 8px;
 }
 
@@ -1148,6 +1188,10 @@ nav#nav button.active svg {
   color: #0d0f12 !important;
 }
 
+:root.light .btn-progress.is-done {
+  color: #ffffff !important;
+}
+
 .btn-progress.is-error {
   animation: btnShake 0.34s ease;
   border-color: var(--danger) !important;
@@ -1231,6 +1275,15 @@ nav#nav button.active svg {
 
 @keyframes prFlash {
   0% { box-shadow: inset 0 0 0 1px var(--accent), 0 0 16px rgba(212, 242, 56, 0.35); background: rgba(212, 242, 56, 0.14); }
+  100% { box-shadow: none; background: transparent; }
+}
+
+:root.light .set-row.pr-flash {
+  animation-name: prFlashLight;
+}
+
+@keyframes prFlashLight {
+  0% { box-shadow: inset 0 0 0 1px var(--accent), 0 0 16px rgba(29, 78, 216, 0.28); background: rgba(29, 78, 216, 0.12); }
   100% { box-shadow: none; background: transparent; }
 }
 
@@ -1328,6 +1381,11 @@ nav#nav button.active svg {
 /* Origin-Aware Modal */
 .modal-backdrop {
   animation: backdropFadeIn 0.2s ease both;
+}
+
+.modal-backdrop.is-static,
+.modal-backdrop.is-static .modal-card {
+  animation: none;
 }
 
 .modal-backdrop.is-closing {
@@ -1428,7 +1486,7 @@ nav#nav button.active svg {
 .swipe-row {
   position: relative;
   overflow: hidden;
-  border-radius: 8px;
+  border-radius: 0;
 }
 
 .swipe-actions {
@@ -1526,8 +1584,16 @@ nav#nav button.active svg {
   animation: toastOut 0.2s var(--ease-exit) both;
 }
 
+:root.light .ex-card.is-dragging {
+  box-shadow: 0 18px 36px rgba(17, 20, 24, 0.22), 0 0 0 1px rgba(29, 78, 216, 0.25);
+}
+
 #toast.is-pr {
   box-shadow: 0 8px 28px rgba(212, 242, 56, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.3);
+}
+
+:root.light #toast.is-pr {
+  box-shadow: 0 8px 24px rgba(29, 78, 216, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.3);
 }
 
 #toast .toast-action {

@@ -61,32 +61,63 @@ const defaultSplits = () => [
 ];
 
 const DB = {
+  _dbPromise: null,
   open() {
-    return new Promise((resolve) => {
-      const req = indexedDB.open('ironlog', 1);
-      req.onupgradeneeded = () => req.result.createObjectStore('k');
-      req.onsuccess = () => resolve(req.result);
-    });
+    if (!this._dbPromise) {
+      this._dbPromise = new Promise((resolve, reject) => {
+        if (typeof indexedDB === 'undefined') {
+          reject(new Error('IndexedDB unavailable'));
+          return;
+        }
+        const req = indexedDB.open('ironlog', 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains('k')) {
+            req.result.createObjectStore('k');
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {
+            db.close();
+            this._dbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          this._dbPromise = null;
+          reject(req.error || new Error('Failed to open database'));
+        };
+        req.onblocked = () => {
+          this._dbPromise = null;
+          reject(new Error('Database upgrade blocked'));
+        };
+      });
+    }
+    return this._dbPromise;
   },
   async get() {
     const db = await this.open();
-    return new Promise((resolve) => {
-      const req = db.transaction('k').objectStore('k').get('s');
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('k');
+      const req = tx.objectStore('k').get('s');
       req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('Failed to read data'));
     });
   },
   async set(val) {
     const db = await this.open();
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const tx = db.transaction('k', 'readwrite');
       tx.objectStore('k').put(val, 's');
       tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error || new Error('Failed to save data'));
+      tx.onabort = () => reject(tx.error || new Error('Save transaction aborted'));
     });
   }
 };
 
 const $ = (sel) => document.querySelector(sel);
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const ymd = (d) => new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
 const today = () => ymd(new Date());
 const weekStart = (s) => {
@@ -111,6 +142,7 @@ let state;
 let wakeLockSentinel = null;
 let autoBackupTimer = null;
 let sessionTicker = null;
+let chimeCtx = null;
 
 const ui = {
   tab: 'workout',
@@ -206,6 +238,7 @@ const motion = {
   toastTimer: null,
   undoFn: null,
   modalClosing: false,
+  lastModal: null,
   skipClickUntil: 0,
   openSwipe: null
 };
@@ -238,9 +271,15 @@ function recordModalOrigin(el) {
 
 function closeModalSmooth() {
   if (!ui.modal || motion.modalClosing) return;
+  const resetTransient = () => {
+    ui.modal = null;
+    ui.editExIdx = null;
+    ui.editSplitIdx = null;
+    ui.draftSplit = null;
+  };
   const backdrop = $('#modal .modal-backdrop');
   if (!backdrop || prefersReducedMotion()) {
-    ui.modal = null;
+    resetTransient();
     render();
     return;
   }
@@ -248,7 +287,7 @@ function closeModalSmooth() {
   backdrop.classList.add('is-closing');
   setTimeout(() => {
     motion.modalClosing = false;
-    ui.modal = null;
+    resetTransient();
     render();
   }, 185);
 }
@@ -556,22 +595,26 @@ function scheduleAutoBackup() {
 
 async function restoreFromAutoBackup() {
   const Filesystem = getCapPlugin('Filesystem');
-  if (!Filesystem) return toast('Auto-backup restore is available in the Android app');
+  if (!Filesystem) {
+    toast('Auto-backup restore is available in the Android app');
+    return false;
+  }
   for (const directory of ['DOCUMENTS', 'DATA']) {
     try {
       const res = await Filesystem.readFile({ path: AUTO_BACKUP_PATH, directory, encoding: 'utf8' });
       const data = JSON.parse(res.data);
-      if (!data.ex || !data.logs || !data.sp) throw new Error('Invalid');
-      if (!confirm('Restore auto-backup? This replaces current data.')) return;
+      if (!isValidBackup(data)) throw new Error('Invalid');
+      if (!confirm('Restore auto-backup? This replaces current data.')) return false;
       state = migrateState(data);
       toast('Auto-backup restored');
       await save();
-      return;
+      return true;
     } catch {
       // Try next directory
     }
   }
   toast('No auto-backup file found');
+  return false;
 }
 
 function setupAndroidBackButton() {
@@ -588,8 +631,7 @@ function setupAndroidBackButton() {
       return;
     }
     if (ui.tab !== 'workout') {
-      ui.tab = 'workout';
-      render();
+      switchTab('workout', true);
       return;
     }
     App.exitApp();
@@ -597,11 +639,20 @@ function setupAndroidBackButton() {
 }
 
 // --- Rest Timer (Timestamp-based) ---
+function ensureAudioCtx() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!chimeCtx || chimeCtx.state === 'closed') chimeCtx = new AudioCtx();
+  if (chimeCtx.state === 'suspended') {
+    chimeCtx.resume().catch(() => {});
+  }
+  return chimeCtx;
+}
+
 function playChime() {
   try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = ensureAudioCtx();
+    if (!ctx) return;
     [880, 1174.66].forEach((freq, idx) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -661,6 +712,7 @@ function tickRestTimer() {
 }
 
 function startRest(seconds = state.restSeconds || 90) {
+  try { ensureAudioCtx(); } catch {}
   timer.total = Math.max(5, seconds);
   timer.remaining = timer.total;
   timer.endAt = Date.now() + timer.total * 1000;
@@ -706,8 +758,9 @@ const calc1RM = (w, r) => (r === 1 ? w : r > 1 ? w * (1 + r / 30) : 0);
 function checkPRs(exName, setObj, excludeLog) {
   if ((setObj.type || 'working') === 'warmup') return null;
   const kind = getExKind(exName);
+  const targetDate = excludeLog?.d || null;
   const pastSets = state.logs
-    .filter((l) => l.ex === exName && l !== excludeLog)
+    .filter((l) => l.ex === exName && l !== excludeLog && (!targetDate || l.d <= targetDate))
     .flatMap((l) => l.sets)
     .filter((s) => (s.type || 'working') !== 'warmup');
   if (!pastSets.length) return null;
@@ -724,17 +777,22 @@ function checkPRs(exName, setObj, excludeLog) {
   const reps = Number(setObj.r) || 0;
   if (reps <= 0 || (kind === 'weighted' && weightKg <= 0)) return null;
 
+  const eps = 1e-4;
   const maxW = Math.max(0, ...pastSets.map((s) => Number(s.w) || 0));
   const max1RM = Math.max(0, ...pastSets.map((s) => calc1RM(Number(s.w) || 0, Number(s.r) || 0)));
-  const maxRepsAtWeight = Math.max(0, ...pastSets.filter((s) => (Number(s.w) || 0) >= weightKg).map((s) => Number(s.r) || 0));
+  const maxRepsAtWeight = Math.max(0, ...pastSets.filter((s) => (Number(s.w) || 0) + eps >= weightKg).map((s) => Number(s.r) || 0));
   const est1RM = calc1RM(weightKg, reps);
+  const dispW = toDisplayWeight(weightKg);
+  const dispMaxW = toDisplayWeight(maxW);
+  const disp1RM = toDisplayWeight(est1RM);
+  const dispMax1RM = toDisplayWeight(max1RM);
 
-  if (weightKg > maxW) return `New Weight PR: ${kind === 'bodyweight' ? 'BW+' : ''}${toDisplayWeight(weightKg)} ${unitLabel()}!`;
+  if (weightKg > maxW + eps && dispW > dispMaxW) return `New Weight PR: ${kind === 'bodyweight' ? 'BW+' : ''}${dispW} ${unitLabel()}!`;
   if (reps > maxRepsAtWeight && maxRepsAtWeight > 0) {
-    const wLabel = kind === 'bodyweight' && weightKg === 0 ? 'BW' : `${toDisplayWeight(weightKg)} ${unitLabel()}`;
+    const wLabel = kind === 'bodyweight' && weightKg === 0 ? 'BW' : `${dispW} ${unitLabel()}`;
     return `New Rep PR: ${reps} reps @ ${wLabel}!`;
   }
-  if (est1RM > max1RM && weightKg > 0) return `New Est. 1RM PR: ${toDisplayWeight(est1RM)} ${unitLabel()}!`;
+  if (est1RM > max1RM + eps && disp1RM > dispMax1RM && weightKg > 0) return `New Est. 1RM PR: ${disp1RM} ${unitLabel()}!`;
   return null;
 }
 
@@ -1010,7 +1068,7 @@ function renderExercisePanel(exName, idxInList, listLen) {
             <button class="ghost xs num" data-action="step-set" data-field="r" data-delta="-1" data-ex="${esc(exName)}" data-idx="${activeIdx}">-1r</button>
             <button class="ghost xs num" data-action="step-set" data-field="r" data-delta="1" data-ex="${esc(exName)}" data-idx="${activeIdx}">+1r</button>
           `}
-          ${kind === 'weighted' ? `<button class="ghost xs" data-action="open-plate-calc" data-weight="${toDisplayWeight(sets[activeIdx]?.w || 60)}" title="Plate calculator">⚖ Plates</button>` : ''}
+          ${kind === 'weighted' ? `<button class="ghost xs" data-action="open-plate-calc" data-weight="${sets[activeIdx]?.w > 0 ? toDisplayWeight(sets[activeIdx].w) : (state.unit === 'lbs' ? 135 : 60)}" title="Plate calculator">⚖ Plates</button>` : ''}
         </div>
       ` : ''}
 
@@ -1129,11 +1187,12 @@ function viewHistory() {
   const loggedWeeks = new Set(activeDates.map(weekStart));
   let streak = 0;
   let cursor = weekStart(today());
+  if (!loggedWeeks.has(cursor)) {
+    cursor = shiftDays(cursor, -7);
+  }
   while (loggedWeeks.has(cursor)) {
     streak += 1;
-    const d = new Date(cursor + 'T00:00');
-    d.setDate(d.getDate() - 7);
-    cursor = ymd(d);
+    cursor = shiftDays(cursor, -7);
   }
 
   const thisMonth = today().slice(0, 7);
@@ -1392,7 +1451,7 @@ function renderMuscleGroupCard(groupData, mode) {
   const visibleSeries = groupData.series.filter((s) => !ui.hiddenChartEx[`${groupData.name}:${s.ex}`]);
   const dates = [...new Set(visibleSeries.flatMap((s) => s.pts.map((p) => p.date)))].sort();
 
-  const W = 320, H = 180, padL = 38, padR = 14, padT = 16, padB = 26;
+  const W = 320, H = 180, padL = 44, padR = 14, padT = 16, padB = 26;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
@@ -1976,12 +2035,29 @@ function render(resetScroll = false) {
   }
 
   const modalEl = $('#modal');
+  const modalChanged = ui.modal !== motion.lastModal;
+  const prevBackdrop = !modalChanged ? modalEl.querySelector('.modal-backdrop') : null;
+  const prevModalScroll = prevBackdrop ? prevBackdrop.scrollTop : 0;
+  const prevPickerScroll = !modalChanged ? (modalEl.querySelector('.picker-list')?.scrollTop || 0) : 0;
+  const prevChipScrolls = !modalChanged ? [...modalEl.querySelectorAll('.chips')].map((el) => el.scrollTop) : [];
+
   modalEl.innerHTML = viewModal();
+  const nextBackdrop = modalEl.querySelector('.modal-backdrop');
   const card = modalEl.querySelector('.modal-card');
   if (card) {
     card.style.setProperty('--ox', `${motion.modalOrigin.x}%`);
     card.style.setProperty('--oy', `${motion.modalOrigin.y}%`);
   }
+  if (nextBackdrop && !modalChanged) {
+    nextBackdrop.classList.add('is-static');
+    nextBackdrop.scrollTop = prevModalScroll;
+    const pl = modalEl.querySelector('.picker-list');
+    if (pl) pl.scrollTop = prevPickerScroll;
+    modalEl.querySelectorAll('.chips').forEach((el, i) => {
+      if (prevChipScrolls[i] != null) el.scrollTop = prevChipScrolls[i];
+    });
+  }
+  motion.lastModal = ui.modal;
 
   const pTarget = state.protein?.target || 150;
   const pToday = state.protein?.logs?.[ui.activeDate] || 0;
@@ -2010,13 +2086,16 @@ function render(resetScroll = false) {
   window.scrollTo(0, scrollY);
 }
 
+let lastStatusBarTheme = null;
 async function syncStatusBar() {
+  if (lastStatusBarTheme === state.theme) return;
   const StatusBar = getCapPlugin('StatusBar');
   if (!StatusBar) return;
   try {
     const isLight = state.theme === 'light';
     await StatusBar.setStyle({ style: isLight ? 'LIGHT' : 'DARK' });
     await StatusBar.setBackgroundColor({ color: isLight ? '#f4f5f7' : '#0d0f12' });
+    lastStatusBarTheme = state.theme;
   } catch {
     // Ignore on unsupported platforms
   }
@@ -2090,9 +2169,31 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+function selectActiveSetRow(rowEl) {
+  if (!rowEl) return;
+  const idx = Number(rowEl.dataset.selectSet);
+  const exName = rowEl.dataset.ex;
+  if (!Number.isInteger(idx) || idx < 0) return;
+  ui.activeSetIdx = idx;
+  const panel = rowEl.closest('.ex-panel');
+  if (!panel) return;
+  panel.querySelectorAll('.set-row').forEach((r) => {
+    r.classList.toggle('target-row', Number(r.dataset.selectSet) === idx);
+  });
+  panel.querySelectorAll('[data-action="step-set"]').forEach((b) => {
+    b.dataset.idx = String(idx);
+  });
+  const plateBtn = panel.querySelector('[data-action="open-plate-calc"]');
+  if (plateBtn && exName) {
+    const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
+    const w = log?.sets?.[idx]?.w;
+    plateBtn.dataset.weight = String(w > 0 ? toDisplayWeight(w) : (state.unit === 'lbs' ? 135 : 60));
+  }
+}
+
 document.addEventListener('focusin', (e) => {
   const row = e.target.closest('[data-select-set]');
-  if (row) ui.activeSetIdx = Number(row.dataset.selectSet);
+  if (row) selectActiveSetRow(row);
 });
 
 document.addEventListener('click', async (e) => {
@@ -2125,7 +2226,7 @@ document.addEventListener('click', async (e) => {
   const btn = e.target.closest('[data-action]');
   if (!btn) {
     const row = e.target.closest('[data-select-set]');
-    if (row) ui.activeSetIdx = Number(row.dataset.selectSet);
+    if (row) selectActiveSetRow(row);
     return;
   }
 
@@ -2286,7 +2387,13 @@ document.addEventListener('click', async (e) => {
     if (!partner) return toast('Add another exercise to link a superset');
     const partnerGrp = map[partner];
     const used = new Set(Object.values(map));
-    const nextLetter = ['A', 'B', 'C', 'D', 'E'].find((l) => !used.has(l)) || 'S';
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+    let nextLetter = alphabet.find((l) => !used.has(l));
+    if (!nextLetter) {
+      let n = 1;
+      while (used.has(`S${n}`)) n += 1;
+      nextLetter = `S${n}`;
+    }
     const grp = partnerGrp || nextLetter;
     map[exName] = grp;
     map[partner] = grp;
@@ -2411,14 +2518,16 @@ document.addEventListener('click', async (e) => {
     if (set.done) {
       motion.lastCheckedKey = `${ui.activeDate}|${exName}|${idx}`;
       haptic([12, 24]);
-      if (ui.activeDate === today()) ensureSessionStarted(ui.activeDate);
+      if (ui.activeDate === today()) {
+        ensureSessionStarted(ui.activeDate);
+      }
       const prMsg = checkPRs(exName, set, log);
       if (prMsg) {
         motion.lastPRKey = `${ui.activeDate}|${exName}|${idx}`;
         haptic([20, 40, 20, 40, 30]);
         toast(prMsg, { isPR: true, duration: 3400 });
       }
-      startRest(getExRest(exName));
+      if (ui.activeDate === today()) startRest(getExRest(exName));
     } else {
       haptic(6);
     }
@@ -2429,7 +2538,8 @@ document.addEventListener('click', async (e) => {
     const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
     if (!log || !log.sets[idx]) return;
     haptic(6);
-    motion.squashAction = `[data-action="cycle-type"][data-ex="${exName.replace(/"/g, '\\"')}"][data-idx="${idx}"]`;
+    const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/(["\\])/g, '\\$1'));
+    motion.squashAction = `[data-action="cycle-type"][data-ex="${escSel(exName)}"][data-idx="${idx}"]`;
     const cur = log.sets[idx].type || 'working';
     log.sets[idx].type = SET_TYPES[(SET_TYPES.indexOf(cur) + 1) % SET_TYPES.length];
     await save();
@@ -2439,7 +2549,8 @@ document.addEventListener('click', async (e) => {
     const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
     if (!log || !log.sets[idx]) return;
     haptic(6);
-    motion.squashAction = `[data-action="cycle-rpe"][data-ex="${exName.replace(/"/g, '\\"')}"][data-idx="${idx}"]`;
+    const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/(["\\])/g, '\\$1'));
+    motion.squashAction = `[data-action="cycle-rpe"][data-ex="${escSel(exName)}"][data-idx="${idx}"]`;
     const cur = log.sets[idx].rpe ?? null;
     log.sets[idx].rpe = RPE_STEPS[(RPE_STEPS.indexOf(cur) + 1) % RPE_STEPS.length];
     await save();
@@ -2459,13 +2570,18 @@ document.addEventListener('click', async (e) => {
   if (action === 'del-set') {
     const date = ui.activeDate;
     const rowEl = btn.closest('.swipe-row');
+    const initLog = state.logs.find((l) => l.d === date && l.ex === exName);
+    const targetRef = initLog?.sets?.[idx];
+    if (!targetRef) return;
     const doDel = async () => {
       const log = state.logs.find((l) => l.d === date && l.ex === exName);
-      if (!log || !log.sets[idx]) return;
-      const removedSet = { ...log.sets[idx] };
+      if (!log) return;
+      const curIdx = log.sets.indexOf(targetRef);
+      if (curIdx < 0) return;
+      const removedSet = { ...targetRef };
       const savedNote = log.note || '';
-      log.sets.splice(idx, 1);
-      if (!log.sets.length) state.logs.splice(state.logs.indexOf(log), 1);
+      log.sets.splice(curIdx, 1);
+      if (!log.sets.length && !log.note) state.logs.splice(state.logs.indexOf(log), 1);
       ui.activeSetIdx = null;
       motion.openSwipe = null;
       haptic(10);
@@ -2475,7 +2591,7 @@ document.addEventListener('click', async (e) => {
         onAction: async () => {
           const targetLog = getOrCreateLog(date, exName);
           if (!targetLog.note && savedNote) targetLog.note = savedNote;
-          targetLog.sets.splice(Math.min(idx, targetLog.sets.length), 0, removedSet);
+          targetLog.sets.splice(Math.min(curIdx, targetLog.sets.length), 0, removedSet);
           await save();
         }
       });
@@ -2488,10 +2604,18 @@ document.addEventListener('click', async (e) => {
     const delta = -15;
     if (timer.paused) {
       timer.remaining = Math.max(0, timer.remaining + delta);
+      if (timer.remaining <= 0) {
+        finishRestTimer(true);
+        return;
+      }
     } else {
-      timer.endAt = Math.max(Date.now(), timer.endAt + delta * 1000);
+      timer.endAt += delta * 1000;
+      if (timer.endAt <= Date.now()) {
+        finishRestTimer(true);
+        return;
+      }
       tickRestTimer();
-      if (timer.endAt > Date.now()) scheduleRestNotification(timer.endAt);
+      scheduleRestNotification(timer.endAt);
     }
     updateRestUI();
     return;
@@ -2515,6 +2639,7 @@ document.addEventListener('click', async (e) => {
       cancelRestNotification();
     } else {
       timer.endAt = Date.now() + timer.remaining * 1000;
+      if (!timer.interval) timer.interval = setInterval(() => tickRestTimer(), 500);
       scheduleRestNotification(timer.endAt);
     }
     updateRestUI();
@@ -2537,12 +2662,15 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'edit-history-day') {
-    ui.activeDate = btn.dataset.date;
+    const targetDate = btn.dataset.date;
+    ui.activeDate = targetDate;
+    if (state.logs.some((l) => l.d === targetDate && l.sets && l.sets.length)) {
+      ui.splitDay = '';
+    }
     ui.extraEx = [];
     ui.openEx = null;
     ui.activeSetIdx = null;
-    ui.tab = 'workout';
-    render();
+    switchTab('workout', true);
     return;
   }
   if (action === 'open-ex-picker') {
@@ -2557,7 +2685,18 @@ document.addEventListener('click', async (e) => {
   if (action === 'picker-muscle') {
     haptic(6);
     ui.exPickerMuscle = btn.dataset.m;
-    render();
+    const bar = btn.closest('.pill-bar');
+    if (bar) {
+      bar.querySelectorAll('.pill').forEach((p) => p.classList.toggle('active', p.dataset.m === ui.exPickerMuscle));
+    }
+    const listBox = $('#ex-picker-list');
+    if (listBox) {
+      listBox.innerHTML = renderExPickerItems();
+      listBox.scrollTop = 0;
+      syncGlideIndicators();
+    } else {
+      render();
+    }
     return;
   }
   if (action === 'pick-ex-today') {
@@ -2589,12 +2728,39 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'del-ex') {
     const rowEl = btn.closest('.ex-lib-row');
+    const targetEx = state.ex[idx];
+    if (!targetEx) return;
     collapseAndRemove(rowEl, async () => {
-      const removed = state.ex[idx];
-      state.ex.splice(idx, 1);
-      if (removed && ui.openEx === removed.n) ui.openEx = null;
+      const curIdx = state.ex.indexOf(targetEx);
+      if (curIdx < 0) return;
+      const name = targetEx.n;
+      state.ex.splice(curIdx, 1);
+      state.sp.forEach((sp) => sp.days.forEach((d) => {
+        d.e = d.e.filter((x) => x !== name);
+      }));
+      Object.keys(state.exOrder || {}).forEach((dt) => {
+        state.exOrder[dt] = state.exOrder[dt].filter((x) => x !== name);
+      });
+      Object.keys(state.hiddenEx || {}).forEach((dt) => {
+        state.hiddenEx[dt] = state.hiddenEx[dt].filter((x) => x !== name);
+      });
+      Object.keys(state.supersets || {}).forEach((dt) => {
+        if (state.supersets[dt][name] != null) {
+          const grp = state.supersets[dt][name];
+          delete state.supersets[dt][name];
+          const rem = Object.keys(state.supersets[dt]).filter((k) => state.supersets[dt][k] === grp);
+          if (rem.length <= 1) rem.forEach((k) => delete state.supersets[dt][k]);
+        }
+      });
+      Object.keys(ui.hiddenChartEx).forEach((k) => {
+        if (k.endsWith(`:${name}`)) delete ui.hiddenChartEx[k];
+      });
+      if (ui.chartTooltip?.ex === name) ui.chartTooltip = null;
+      ui.extraEx = ui.extraEx.filter((x) => x !== name);
+      if (ui.openEx === name) ui.openEx = null;
+      if (ui.historyEx === name) ui.historyEx = null;
       haptic([12, 20]);
-      toast(removed ? `Deleted ${removed.n}` : 'Exercise deleted');
+      toast(`Deleted ${name}`);
       await save();
     });
     return;
@@ -2629,6 +2795,14 @@ document.addEventListener('click', async (e) => {
             delete state.supersets[dt][oldName];
           }
         });
+        Object.keys(ui.hiddenChartEx).forEach((k) => {
+          if (k.endsWith(`:${oldName}`)) {
+            const grp = k.slice(0, -(oldName.length + 1));
+            ui.hiddenChartEx[`${grp}:${name}`] = ui.hiddenChartEx[k];
+            delete ui.hiddenChartEx[k];
+          }
+        });
+        if (ui.chartTooltip?.ex === oldName) ui.chartTooltip.ex = name;
         ui.extraEx = ui.extraEx.map((x) => (x === oldName ? name : x));
         if (ui.openEx === oldName) ui.openEx = name;
         if (ui.historyEx === oldName) ui.historyEx = name;
@@ -2636,8 +2810,9 @@ document.addEventListener('click', async (e) => {
     } else {
       if (state.ex.some((x) => x.n.toLowerCase() === name.toLowerCase())) return toast('Exercise already exists');
       state.ex.push({ n: name, m: muscle, kind, restSec });
-      ui.extraEx.push(name);
+      if (ui.tab === 'workout' && !ui.extraEx.includes(name)) ui.extraEx.push(name);
     }
+    ui.editExIdx = null;
     ui.modal = null;
     await save();
     return;
@@ -2662,12 +2837,16 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'del-split') {
     const cardEl = btn.closest('.split-card');
+    const targetSplit = state.sp[idx];
+    if (!targetSplit) return;
     collapseAndRemove(cardEl, async () => {
-      state.sp.splice(idx, 1);
+      const curIdx = state.sp.indexOf(targetSplit);
+      if (curIdx < 0) return;
+      state.sp.splice(curIdx, 1);
       if (ui.splitDay) {
         const [si, di] = ui.splitDay.split(':').map(Number);
-        if (si === idx) ui.splitDay = '';
-        else if (si > idx) ui.splitDay = `${si - 1}:${di}`;
+        if (si === curIdx) ui.splitDay = '';
+        else if (si > curIdx) ui.splitDay = `${si - 1}:${di}`;
       }
       haptic([12, 20]);
       toast('Split deleted');
@@ -2695,11 +2874,21 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'save-split') {
     const sp = ui.draftSplit;
+    if (!sp) return;
+    if (sp.days.some((d) => !d.n.trim() && d.e.length)) {
+      return toast('Give every day with exercises a name');
+    }
     const validDays = sp.days.filter((d) => d.n.trim() && d.e.length);
     if (!sp.n.trim() || !validDays.length) return toast('Add a split name and at least one day');
     const clean = { n: sp.n.trim(), days: validDays.map((d) => ({ n: d.n.trim(), e: d.e })) };
     if (ui.editSplitIdx != null) state.sp[ui.editSplitIdx] = clean;
     else state.sp.push(clean);
+    if (ui.splitDay) {
+      const [si, di] = ui.splitDay.split(':').map(Number);
+      if (!state.sp[si] || !state.sp[si].days[di]) ui.splitDay = '';
+    }
+    ui.editSplitIdx = null;
+    ui.draftSplit = null;
     ui.modal = null;
     await save();
     return;
@@ -2748,22 +2937,28 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'save-body-log') {
     const d = $('#bl-date').value || today();
-    const wRaw = Number($('#bl-weight').value);
-    const waistRaw = Number($('#bl-waist').value);
-    const chestRaw = Number($('#bl-chest').value);
-    const armsRaw = Number($('#bl-arms').value);
-    const waistCm = waistRaw > 0 ? waistRaw : null;
-    const chestCm = chestRaw > 0 ? chestRaw : null;
-    const armsCm = armsRaw > 0 ? armsRaw : null;
+    const wStr = $('#bl-weight').value.trim();
+    const waistStr = $('#bl-waist').value.trim();
+    const chestStr = $('#bl-chest').value.trim();
+    const armsStr = $('#bl-arms').value.trim();
+    const wRaw = Number(wStr);
+    const waistRaw = Number(waistStr);
+    const chestRaw = Number(chestStr);
+    const armsRaw = Number(armsStr);
     const note = $('#bl-note').value.trim();
-    const weightKg = wRaw > 0 ? fromDisplayWeight(wRaw) : null;
-    if (!weightKg && !waistCm && !chestCm && !armsCm) return toast('Enter a positive weight or measurement');
     state.bodyLogs = state.bodyLogs || [];
     const existingIdx = state.bodyLogs.findIndex((b) => b.d === d);
-    const entry = { d, weightKg, waistCm, chestCm, armsCm, note };
+    const prev = existingIdx >= 0 ? state.bodyLogs[existingIdx] : null;
+    const weightKg = wStr ? (wRaw > 0 ? fromDisplayWeight(wRaw) : null) : (prev?.weightKg ?? null);
+    const waistCm = waistStr ? (waistRaw > 0 ? waistRaw : null) : (prev?.waistCm ?? null);
+    const chestCm = chestStr ? (chestRaw > 0 ? chestRaw : null) : (prev?.chestCm ?? null);
+    const armsCm = armsStr ? (armsRaw > 0 ? armsRaw : null) : (prev?.armsCm ?? null);
+    const finalNote = note || prev?.note || '';
+    if (!weightKg && !waistCm && !chestCm && !armsCm) return toast('Enter a positive weight or measurement');
+    const entry = { d, weightKg, waistCm, chestCm, armsCm, note: finalNote };
     if (existingIdx >= 0) state.bodyLogs[existingIdx] = entry;
     else state.bodyLogs.push(entry);
-    toast('Body log saved');
+    toast(prev ? 'Body log updated' : 'Body log saved');
     await save();
     return;
   }
@@ -2802,10 +2997,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'restore-autobackup') {
-    await runWithBtnProgress(btn, async () => {
-      await restoreFromAutoBackup();
-      return true;
-    }, 'Done');
+    await runWithBtnProgress(btn, async () => restoreFromAutoBackup(), 'Restored');
     return;
   }
   if (action === 'export-json') {
@@ -2813,7 +3005,10 @@ document.addEventListener('click', async (e) => {
       const ok = await exportFile(JSON.stringify(state), `ironlog-backup-${today()}.json`, 'application/json');
       if (ok) {
         state.lastBackup = Date.now();
-        await save();
+        await DB.set(state);
+        scheduleAutoBackup();
+        const lbEl = btn.closest('.card')?.querySelector('.muted');
+        if (lbEl) lbEl.textContent = `Last backup: ${new Date(state.lastBackup).toDateString()}`;
         toast('Backup exported');
       }
       return ok;
@@ -2898,6 +3093,12 @@ document.addEventListener('click', async (e) => {
   if (action === 'cloud-push') {
     const url = ($('#cloud-url')?.value || state.cloudSync?.url || '').trim();
     if (!url) return toast('Enter a Cloud Sync URL first');
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Invalid');
+    } catch {
+      return toast('Enter a valid http(s) URL');
+    }
     state.cloudSync = { url };
     await runWithBtnProgress(btn, async () => {
       try {
@@ -2908,7 +3109,9 @@ document.addEventListener('click', async (e) => {
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         state.lastBackup = Date.now();
-        await save();
+        await DB.set(state);
+        const lbEl = document.querySelector('[data-action="export-json"]')?.closest('.card')?.querySelector('.muted');
+        if (lbEl) lbEl.textContent = `Last backup: ${new Date(state.lastBackup).toDateString()}`;
         toast('Synced to cloud');
         return true;
       } catch (err) {
@@ -2921,13 +3124,19 @@ document.addEventListener('click', async (e) => {
   if (action === 'cloud-pull') {
     const url = ($('#cloud-url')?.value || state.cloudSync?.url || '').trim();
     if (!url) return toast('Enter a Cloud Sync URL first');
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Invalid');
+    } catch {
+      return toast('Enter a valid http(s) URL');
+    }
     state.cloudSync = { url };
     await runWithBtnProgress(btn, async () => {
       try {
         const res = await fetch(url);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (!data || !data.ex || !data.logs || !data.sp) throw new Error('Invalid backup data');
+        if (!isValidBackup(data)) throw new Error('Invalid backup data');
         if (!confirm('Pulling from cloud will replace your current local data. Continue?')) return false;
         state = migrateState(data);
         state.cloudSync = { url };
@@ -2962,8 +3171,25 @@ function parseCsvLine(line) {
   return out;
 }
 
+function guessMuscle(exName) {
+  const n = exName.toLowerCase();
+  if (/romanian|rdl|leg curl|hamstring|good morning/.test(n)) return 'Hamstrings';
+  if (/hip thrust|glute/.test(n)) return 'Glutes';
+  if (/calf/.test(n)) return 'Calves';
+  if (/crunch|plank|ab |abs|leg raise|sit-up|situp/.test(n)) return 'Abs';
+  if (/deadlift/.test(n)) return 'Deadlift';
+  if (/squat|leg press|leg ext|lunge|quad/.test(n)) return 'Quads';
+  if (/curl/.test(n)) return 'Biceps';
+  if (/tricep|pushdown|skull|dip/.test(n)) return 'Triceps';
+  if (/overhead|ohp|lateral|rear delt|shoulder|face pull|military/.test(n)) return 'Shoulders';
+  if (/row|pull-up|pullup|pulldown|lat |chin-up|chinup|shrug/.test(n)) return 'Back';
+  if (/bench|chest|fly|pec|push-up|pushup/.test(n)) return 'Chest';
+  return 'Chest';
+}
+
 function importStrongHevyCsv(text) {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim());
+  const cleanText = String(text || '').replace(/^\uFEFF/, '');
+  const lines = cleanText.split(/\r?\n/).filter((l) => l.trim());
   if (lines.length < 2) return 0;
   const headers = parseCsvLine(lines[0]).map((h) => h.toLowerCase());
   const idxDate = headers.findIndex((h) => h === 'date' || h === 'start_time');
@@ -2971,6 +3197,8 @@ function importStrongHevyCsv(text) {
   const idxW = headers.findIndex((h) => h.startsWith('weight'));
   const idxR = headers.findIndex((h) => h === 'reps' || h === 'reps/sec');
   const idxSec = headers.findIndex((h) => h === 'seconds' || h === 'duration_seconds');
+  const idxType = headers.findIndex((h) => h === 'type' || h === 'set_type');
+  const idxRpe = headers.findIndex((h) => h === 'rpe');
   const idxNote = headers.findIndex((h) => h === 'notes' || h === 'note' || h === 'exercise_notes');
   if (idxDate < 0 || idxEx < 0) return -1;
 
@@ -2983,18 +3211,30 @@ function importStrongHevyCsv(text) {
     const exName = (cols[idxEx] || '').trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate) || !exName) continue;
 
-    if (!state.ex.some((e) => e.n.toLowerCase() === exName.toLowerCase())) {
-      state.ex.push({ n: exName, m: 'Chest', kind: idxSec >= 0 && Number(cols[idxSec]) > 0 && !(Number(cols[idxR]) > 0) ? 'timed' : 'weighted', restSec: null });
+    let exDef = state.ex.find((e) => e.n.toLowerCase() === exName.toLowerCase());
+    if (!exDef) {
+      const inferredKind = idxSec >= 0 && Number(cols[idxSec]) > 0 && !(Number(cols[idxR]) > 0)
+        ? 'timed'
+        : (DEFAULT_BODYWEIGHT.has(exName) ? 'bodyweight' : 'weighted');
+      exDef = { n: exName, m: guessMuscle(exName), kind: inferredKind, restSec: null };
+      state.ex.push(exDef);
     }
-    const rawW = idxW >= 0 ? (Number(cols[idxW]) || 0) : 0;
+    const canonicalName = exDef.n;
+    const rawW = idxW >= 0 ? Math.max(0, Number(cols[idxW]) || 0) : 0;
     const wKg = isLbs ? Math.round((rawW / KG_TO_LB) * 100) / 100 : rawW;
-    const reps = idxR >= 0 ? (Number(cols[idxR]) || 0) : 0;
-    const sec = idxSec >= 0 ? (Number(cols[idxSec]) || 0) : 0;
-    const log = getOrCreateLog(rawDate, exName);
-    if (sec > 0 && reps === 0) {
-      log.sets.push({ sec, r: 1, w: wKg, type: 'working', done: true });
+    const reps = idxR >= 0 ? Math.max(0, Number(cols[idxR]) || 0) : 0;
+    const sec = idxSec >= 0 ? Math.max(0, Number(cols[idxSec]) || 0) : 0;
+    const rawType = idxType >= 0 ? (cols[idxType] || '').toLowerCase() : 'working';
+    const setType = SET_TYPES.includes(rawType) ? rawType : 'working';
+    const rpeVal = idxRpe >= 0 && cols[idxRpe] !== '' ? Number(cols[idxRpe]) : NaN;
+    const rpe = Number.isFinite(rpeVal) && rpeVal >= 1 && rpeVal <= 10 ? rpeVal : null;
+    const log = getOrCreateLog(rawDate, canonicalName);
+    if (exDef.kind === 'timed' && idxSec < 0 && reps > 0) {
+      log.sets.push({ sec: reps, r: 1, w: wKg, type: setType, rpe, done: true });
+    } else if (sec > 0 && reps === 0) {
+      log.sets.push({ sec, r: 1, w: wKg, type: setType, rpe, done: true });
     } else {
-      log.sets.push({ r: reps, w: wKg, type: 'working', done: true });
+      log.sets.push({ r: reps, w: wKg, type: setType, rpe, done: true });
     }
     if (idxNote >= 0 && cols[idxNote] && !log.note) log.note = cols[idxNote];
     addedSets += 1;
@@ -3022,7 +3262,7 @@ document.addEventListener('change', async (e) => {
     if (!file) return;
     try {
       const data = JSON.parse(await file.text());
-      if (!data.ex || !data.logs || !data.sp) throw new Error('Invalid');
+      if (!isValidBackup(data)) throw new Error('Invalid');
       if (!confirm('Importing this backup will replace all current data. Continue?')) return;
       state = migrateState(data);
       toast('Backup imported');
@@ -3063,7 +3303,7 @@ document.addEventListener('input', async (e) => {
   if (e.target.id === 'plate-target') {
     ui.plateTargetDisp = Number(e.target.value) || 0;
     const resEl = $('#plate-result');
-    if (resEl) resEl.innerHTML = renderPlateResultHtml(ui.plateTargetDisp, ui.plateBarDisp || 20);
+    if (resEl) resEl.innerHTML = renderPlateResultHtml(ui.plateTargetDisp, ui.plateBarDisp ?? (state.unit === 'lbs' ? 45 : 20));
     return;
   }
 
@@ -3092,16 +3332,20 @@ document.addEventListener('input', async (e) => {
   }
   if (search === 'split-ex') {
     ui.splitSearch = e.target.value;
-    ui.draftSplit.days.forEach((_, di) => {
-      const box = $(`#split-chips-${di}`);
-      if (box) box.innerHTML = renderSplitChips(di);
-    });
+    if (ui.draftSplit) {
+      ui.draftSplit.days.forEach((_, di) => {
+        const box = $(`#split-chips-${di}`);
+        if (box) box.innerHTML = renderSplitChips(di);
+      });
+    }
     return;
   }
 
   const inp = e.target.dataset.input;
-  if (inp === 'split-name') ui.draftSplit.n = e.target.value;
-  if (inp === 'day-name') ui.draftSplit.days[Number(e.target.dataset.idx)].n = e.target.value;
+  if (inp === 'split-name' && ui.draftSplit) ui.draftSplit.n = e.target.value;
+  if (inp === 'day-name' && ui.draftSplit?.days[Number(e.target.dataset.idx)]) {
+    ui.draftSplit.days[Number(e.target.dataset.idx)].n = e.target.value;
+  }
 
   const setField = e.target.dataset.setField;
   if (setField) {
@@ -3132,21 +3376,45 @@ document.addEventListener('input', async (e) => {
   }
 });
 
+function isValidBackup(data) {
+  return Boolean(data && typeof data === 'object' && Array.isArray(data.ex) && Array.isArray(data.logs) && Array.isArray(data.sp));
+}
+
 function migrateState(s) {
+  if (!s.theme) s.theme = 'dark';
   if (!s.unit) s.unit = 'kg';
   if (!s.restSeconds) s.restSeconds = 90;
+  if (!s.created) s.created = Date.now();
+  if (s.lastBackup == null) s.lastBackup = 0;
   if (s.keepAwake == null) s.keepAwake = false;
   if (s.autoBackup == null) s.autoBackup = true;
-  if (!s.bodyLogs) s.bodyLogs = [];
+  if (!Array.isArray(s.logs)) s.logs = [];
+  if (!Array.isArray(s.sp)) s.sp = defaultSplits();
+  if (!Array.isArray(s.bodyLogs)) s.bodyLogs = [];
   if (!s.sessions) s.sessions = {};
   if (!s.exOrder) s.exOrder = {};
   if (!s.supersets) s.supersets = {};
   if (!s.hiddenEx) s.hiddenEx = {};
   if (!s.dayTags) s.dayTags = {};
-  if (!s.protein) s.protein = { target: 150, logs: {} };
-  if (!s.cloudSync) s.cloudSync = { url: '' };
-  s.ex = (s.ex || []).map((e) => ({
+  if (!s.protein || typeof s.protein !== 'object') s.protein = { target: 150, logs: {} };
+  if (!(Number(s.protein.target) > 0)) s.protein.target = 150;
+  if (!s.protein.logs || typeof s.protein.logs !== 'object') s.protein.logs = {};
+  if (!s.cloudSync || typeof s.cloudSync !== 'object') s.cloudSync = { url: '' };
+  s.logs = s.logs.filter((l) => l && typeof l.d === 'string' && typeof l.ex === 'string').map((l) => ({
+    ...l,
+    sets: Array.isArray(l.sets) ? l.sets : [],
+    note: typeof l.note === 'string' ? l.note : ''
+  }));
+  s.sp = s.sp.filter((sp) => sp && typeof sp.n === 'string').map((sp) => ({
+    ...sp,
+    days: Array.isArray(sp.days) ? sp.days.filter((d) => d && typeof d.n === 'string').map((d) => ({
+      ...d,
+      e: Array.isArray(d.e) ? d.e : []
+    })) : []
+  }));
+  s.ex = (Array.isArray(s.ex) ? s.ex : []).filter((e) => e && typeof e.n === 'string' && e.n.trim()).map((e) => ({
     ...e,
+    m: e.m || guessMuscle(e.n),
     kind: e.kind || (DEFAULT_BODYWEIGHT.has(e.n) ? 'bodyweight' : 'weighted'),
     restSec: e.restSec ?? null
   }));
@@ -3207,6 +3475,7 @@ function setupFluidInteractions() {
       haptic([16, 20]);
       target.dataset.holdConfirmed = '1';
       target.click();
+      motion.skipClickUntil = Date.now() + 450;
     }, HOLD_MS);
   });
   document.addEventListener('contextmenu', (e) => {
@@ -3216,7 +3485,7 @@ function setupFluidInteractions() {
   document.addEventListener('pointercancel', cancelHold);
   document.addEventListener('pointerleave', (e) => {
     if (holdTarget && e.target === holdTarget) cancelHold();
-  });
+  }, true);
 
   // 4. Drag-Lift reordering for workout exercise cards (.drag-handle)
   let drag = null;
@@ -3298,6 +3567,7 @@ function setupFluidInteractions() {
   };
   document.addEventListener('pointerup', finishDrag);
   document.addEventListener('pointercancel', finishDrag);
+  window.addEventListener('blur', cleanupDrag);
 
   // 5. Swipe Actions (.swipe-row) & 6. Swipe to Change Tabs (#app)
   let swipe = null;
@@ -3336,7 +3606,7 @@ function setupFluidInteractions() {
     // Priority B: Swipe to Change Tabs (skip horizontal scrollers, inputs, charts, modals, drag handles)
     if (ui.modal) return;
     if (!e.target.closest('#app')) return;
-    if (e.target.closest('.pill-bar, .swipe-row, .drag-handle, input, select, textarea, svg, .plate-visual')) return;
+    if (e.target.closest('.pill-bar, .swipe-row, .drag-handle, [data-hold], input, select, textarea, svg, .plate-visual')) return;
     tabSwipe = {
       startX: t.clientX,
       startY: t.clientY,
@@ -3434,37 +3704,44 @@ function setupFluidInteractions() {
 }
 
 (async () => {
-  state = await DB.get();
-  if (!state) {
-    state = {
-      theme: 'dark',
-      unit: 'kg',
-      restSeconds: 90,
-      keepAwake: false,
-      autoBackup: true,
-      created: Date.now(),
-      lastBackup: 0,
-      logs: [],
-      bodyLogs: [],
-      sessions: {},
-      exOrder: {},
-      supersets: {},
-      hiddenEx: {},
-      dayTags: {},
-      protein: { target: 150, logs: {} },
-      cloudSync: { url: '' },
-      sp: defaultSplits(),
-      ex: Object.entries(DEFAULT_EXERCISES).flatMap(([m, s]) =>
-        s.split(',').map((n) => ({ n, m, kind: DEFAULT_BODYWEIGHT.has(n) ? 'bodyweight' : 'weighted', restSec: null }))
-      )
-    };
-    await DB.set(state);
-  } else {
-    state = migrateState(state);
-    await DB.set(state);
+  try {
+    state = await DB.get();
+    if (!state) {
+      state = {
+        theme: 'dark',
+        unit: 'kg',
+        restSeconds: 90,
+        keepAwake: false,
+        autoBackup: true,
+        created: Date.now(),
+        lastBackup: 0,
+        logs: [],
+        bodyLogs: [],
+        sessions: {},
+        exOrder: {},
+        supersets: {},
+        hiddenEx: {},
+        dayTags: {},
+        protein: { target: 150, logs: {} },
+        cloudSync: { url: '' },
+        sp: defaultSplits(),
+        ex: Object.entries(DEFAULT_EXERCISES).flatMap(([m, s]) =>
+          s.split(',').map((n) => ({ n, m, kind: DEFAULT_BODYWEIGHT.has(n) ? 'bodyweight' : 'weighted', restSec: null }))
+        )
+      };
+      await DB.set(state);
+    } else {
+      state = migrateState(state);
+      await DB.set(state);
+    }
+    setupAndroidBackButton();
+    setupFluidInteractions();
+    await syncWakeLock();
+    render();
+  } catch (err) {
+    const appEl = $('#app');
+    if (appEl) {
+      appEl.innerHTML = `<div class="card" style="margin-top:24px"><h2 style="margin-top:0">Storage Error</h2><p class="muted">Could not open IronLog database (${esc(err?.message || 'unknown error')}). Please restart the app.</p></div>`;
+    }
   }
-  setupAndroidBackButton();
-  setupFluidInteractions();
-  await syncWakeLock();
-  render();
 })();
