@@ -190,14 +190,271 @@ const formatSetShort = (s, kind) => {
   return `${s.r}×${toDisplayWeight(s.w)}${unitLabel()}`;
 };
 
-function toast(msg) {
+const TAB_ORDER = ['workout', 'history', 'splits', 'progress', 'settings'];
+const CHECK_SVG = '<svg class="check-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg>';
+const SEARCH_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>';
+
+const motion = {
+  modalOrigin: { x: 50, y: 50 }, // viewport %
+  tabDir: null, // 'right' | 'left' | null
+  navRect: null,
+  glideRects: {},
+  lastCheckedKey: null,
+  lastPRKey: null,
+  squashAction: null,
+  searchOpen: { pr: false, 'ex-lib': false, 'ex-picker': false },
+  toastTimer: null,
+  undoFn: null,
+  modalClosing: false,
+  skipClickUntil: 0,
+  openSwipe: null
+};
+
+function haptic(pattern = 10) {
+  try {
+    if (navigator.vibrate) navigator.vibrate(pattern);
+  } catch {
+    // Ignore vibration errors
+  }
+}
+
+function prefersReducedMotion() {
+  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function recordModalOrigin(el) {
+  if (!el || typeof el.getBoundingClientRect !== 'function') {
+    motion.modalOrigin = { x: 50, y: 50 };
+    return;
+  }
+  const r = el.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  motion.modalOrigin = {
+    x: Math.round((cx / Math.max(1, window.innerWidth)) * 100),
+    y: Math.round((cy / Math.max(1, window.innerHeight)) * 100)
+  };
+}
+
+function closeModalSmooth() {
+  if (!ui.modal || motion.modalClosing) return;
+  const backdrop = $('#modal .modal-backdrop');
+  if (!backdrop || prefersReducedMotion()) {
+    ui.modal = null;
+    render();
+    return;
+  }
+  motion.modalClosing = true;
+  backdrop.classList.add('is-closing');
+  setTimeout(() => {
+    motion.modalClosing = false;
+    ui.modal = null;
+    render();
+  }, 185);
+}
+
+function triggerSquash(el) {
+  if (!el) return;
+  el.classList.remove('is-squash');
+  void el.offsetWidth;
+  el.classList.add('is-squash');
+}
+
+function collapseAndRemove(el, onDone) {
+  if (!el || prefersReducedMotion()) {
+    onDone();
+    return;
+  }
+  const h = el.getBoundingClientRect().height;
+  el.style.maxHeight = `${h}px`;
+  el.style.overflow = 'hidden';
+  void el.offsetHeight;
+  el.classList.add('is-collapsing');
+  setTimeout(() => { onDone(); }, 235);
+}
+
+async function runWithBtnProgress(btn, fn, doneLabel = 'Done') {
+  if (!btn || btn.classList.contains('is-loading')) return fn();
+  const origHtml = btn.innerHTML;
+  const origMinW = btn.style.minWidth;
+  btn.style.minWidth = `${btn.getBoundingClientRect().width}px`;
+  btn.classList.add('btn-progress', 'is-loading');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="btn-spinner"></span>';
+  let result = false;
+  try {
+    result = await fn();
+  } catch {
+    result = false;
+  }
+  btn.classList.remove('is-loading');
+  if (result) {
+    haptic([12, 30, 16]);
+    btn.classList.add('is-done');
+    btn.innerHTML = `<svg class="check-svg is-draw" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg><span>${esc(doneLabel)}</span>`;
+  } else {
+    haptic([30, 30]);
+    btn.classList.add('is-error');
+    btn.innerHTML = origHtml;
+  }
+  setTimeout(() => {
+    if (!btn.isConnected) return;
+    btn.classList.remove('is-done', 'is-error');
+    btn.disabled = false;
+    btn.innerHTML = origHtml;
+    btn.style.minWidth = origMinW;
+  }, 1100);
+  return result;
+}
+
+function toggleThemeWithWipe(triggerEl) {
+  const apply = async () => {
+    state.theme = state.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.classList.toggle('light', state.theme === 'light');
+    syncStatusBar();
+    await DB.set(state);
+    scheduleAutoBackup();
+    render();
+  };
+
+  if (prefersReducedMotion()) {
+    apply();
+    return;
+  }
+
+  const r = triggerEl ? triggerEl.getBoundingClientRect() : null;
+  const x = r ? r.left + r.width / 2 : window.innerWidth - 32;
+  const y = r ? r.top + r.height / 2 : 32;
+  const endRadius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y)
+  );
+
+  if (document.startViewTransition) {
+    const transition = document.startViewTransition(() => apply());
+    transition.ready.then(() => {
+      document.documentElement.animate(
+        { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${endRadius}px at ${x}px ${y}px)`] },
+        { duration: 420, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', pseudoElement: '::view-transition-new(root)' }
+      );
+    }).catch(() => {});
+  } else {
+    document.documentElement.classList.add('theme-fade');
+    apply().finally(() => {
+      setTimeout(() => document.documentElement.classList.remove('theme-fade'), 360);
+    });
+  }
+}
+
+function switchTab(nextTab, animate = true) {
+  if (!TAB_ORDER.includes(nextTab) || nextTab === ui.tab) return;
+  const oldIdx = TAB_ORDER.indexOf(ui.tab);
+  const newIdx = TAB_ORDER.indexOf(nextTab);
+  motion.tabDir = animate ? (newIdx > oldIdx ? 'right' : 'left') : null;
+  ui.tab = nextTab;
+  ui.openEx = null;
+  motion.openSwipe = null;
+  haptic(8);
+  render(true);
+}
+
+function renderSearchExpand(key, placeholder, value) {
+  const hasVal = Boolean(value && value.length);
+  const isOpen = Boolean(motion.searchOpen[key] || hasVal);
+  return `
+    <div class="search-expand ${isOpen ? 'is-open' : ''} ${hasVal ? 'has-value' : ''}" data-search-wrap="${key}">
+      <button type="button" class="search-expand-btn" data-action="toggle-search" data-key="${key}" aria-label="Search">${SEARCH_SVG}</button>
+      <input type="search" placeholder="${esc(placeholder)}" data-search="${key}" value="${esc(value || '')}">
+      <button type="button" class="search-clear-btn" data-action="clear-search" data-key="${key}" aria-label="Clear search">×</button>
+    </div>
+  `;
+}
+
+function syncGlideIndicators() {
+  // Bottom Nav Glide
+  const nav = $('#nav');
+  if (nav) {
+    let glide = nav.querySelector('.nav-glide');
+    if (!glide) {
+      glide = document.createElement('div');
+      glide.className = 'nav-glide';
+      nav.prepend(glide);
+    }
+    const activeBtn = nav.querySelector('button.active');
+    if (activeBtn) {
+      const targetX = activeBtn.offsetLeft + 4;
+      const targetW = Math.max(0, activeBtn.offsetWidth - 8);
+      if (motion.navRect && (motion.navRect.x !== targetX || motion.navRect.w !== targetW)) {
+        glide.style.transition = 'none';
+        glide.style.transform = `translate3d(${motion.navRect.x}px, 0, 0)`;
+        glide.style.width = `${motion.navRect.w}px`;
+        void glide.offsetWidth;
+        glide.style.transition = '';
+      }
+      glide.style.transform = `translate3d(${targetX}px, 0, 0)`;
+      glide.style.width = `${targetW}px`;
+      motion.navRect = { x: targetX, w: targetW };
+    }
+  }
+
+  // Pill Bar Glides
+  document.querySelectorAll('.pill-bar[data-glide-id]').forEach((bar) => {
+    const gid = bar.dataset.glideId;
+    const activePill = bar.querySelector('.pill.active');
+    if (!activePill) return;
+    bar.classList.add('has-glide');
+    let glide = bar.querySelector('.pill-glide');
+    if (!glide) {
+      glide = document.createElement('div');
+      glide.className = 'pill-glide';
+      bar.prepend(glide);
+    }
+    const targetX = activePill.offsetLeft;
+    const targetW = activePill.offsetWidth;
+    const prev = motion.glideRects[gid];
+    if (prev && (prev.x !== targetX || prev.w !== targetW)) {
+      glide.style.transition = 'none';
+      glide.style.transform = `translate3d(${prev.x}px, 0, 0)`;
+      glide.style.width = `${prev.w}px`;
+      void glide.offsetWidth;
+      glide.style.transition = '';
+    } else if (!prev) {
+      glide.style.transition = 'none';
+    }
+    glide.style.transform = `translate3d(${targetX}px, 0, 0)`;
+    glide.style.width = `${targetW}px`;
+    if (!prev) {
+      void glide.offsetWidth;
+      glide.style.transition = '';
+    }
+    motion.glideRects[gid] = { x: targetX, w: targetW };
+    // Keep active pill scrolled into view on overflow bars
+    if (bar.scrollWidth > bar.clientWidth + 4) {
+      const viewLeft = bar.scrollLeft;
+      const viewRight = viewLeft + bar.clientWidth;
+      if (targetX < viewLeft || targetX + targetW > viewRight) {
+        bar.scrollTo({ left: Math.max(0, targetX - bar.clientWidth / 2 + targetW / 2), behavior: 'smooth' });
+      }
+    }
+  });
+}
+
+function toast(msg, opts = {}) {
+  clearTimeout(motion.toastTimer);
   const existing = $('#toast');
   if (existing) existing.remove();
+  motion.undoFn = typeof opts.onAction === 'function' ? opts.onAction : null;
   const el = document.createElement('div');
   el.id = 'toast';
-  el.textContent = msg;
+  if (opts.isPR) el.classList.add('is-pr');
+  el.innerHTML = `${opts.isPR ? '<svg class="check-svg is-draw" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg>' : ''}<span>${esc(msg)}</span>${opts.actionLabel && motion.undoFn ? `<button type="button" class="toast-action" data-toast-action="1">${esc(opts.actionLabel)}</button>` : ''}`;
   document.body.append(el);
-  setTimeout(() => el.remove(), 2600);
+  const dur = opts.duration || (motion.undoFn ? 4200 : 2600);
+  motion.toastTimer = setTimeout(() => {
+    el.classList.add('is-out');
+    motion.undoFn = null;
+    setTimeout(() => el.remove(), 220);
+  }, dur);
 }
 
 // --- Wake Lock (Keep Screen Awake) ---
@@ -324,8 +581,7 @@ function setupAndroidBackButton() {
   if (!App) return;
   App.addListener('backButton', () => {
     if (ui.modal) {
-      ui.modal = null;
-      render();
+      closeModalSmooth();
       return;
     }
     if (ui.openEx) {
@@ -703,7 +959,7 @@ function renderExercisePanel(exName, idxInList, listLen) {
           <button class="ghost xs" data-action="move-ex" data-dir="-1" data-ex="${esc(exName)}" ${idxInList === 0 ? 'disabled' : ''} title="Move up">↑</button>
           <button class="ghost xs" data-action="move-ex" data-dir="1" data-ex="${esc(exName)}" ${idxInList >= listLen - 1 ? 'disabled' : ''} title="Move down">↓</button>
           <button class="${myGroup ? 'active' : 'ghost'} xs" data-action="toggle-superset" data-ex="${esc(exName)}" title="Link superset with next exercise">${myGroup ? `SS ${myGroup}` : 'SS'}</button>
-          <button class="danger xs" data-action="remove-ex-today" data-ex="${esc(exName)}" title="Remove exercise from this day">Remove</button>
+          <button class="danger xs" data-action="remove-ex-today" data-hold="remove-ex-today" data-hold-label="Hold to remove" data-ex="${esc(exName)}" title="Hold to remove exercise from this day">Remove</button>
         </div>
       </div>
 
@@ -723,15 +979,24 @@ function renderExercisePanel(exName, idxInList, listLen) {
         const rpeLabel = s.rpe != null ? s.rpe : '—';
         const val2 = kind === 'timed' ? (s.sec ?? s.r ?? 30) : s.r;
         const isTarget = idx === activeIdx;
+        const rowKey = `${date}|${exName}|${idx}`;
+        const drawCls = motion.lastCheckedKey === rowKey ? 'is-draw' : '';
+        const prCls = motion.lastPRKey === rowKey ? 'pr-flash' : '';
         return `
-          <div class="set-grid set-row ${s.done ? 'done' : ''} ${isTarget ? 'target-row' : ''}" data-select-set="${idx}" data-ex="${esc(exName)}">
-            <button class="set-type-btn ${sType}" data-action="cycle-type" data-ex="${esc(exName)}" data-idx="${idx}" title="Tap to cycle set type (W / WU / D / F)">${idx + 1}${typeSuffix ? `·${typeSuffix}` : ''}</button>
-            <span class="num muted prev-cell">${prevSet}</span>
-            <input type="number" inputmode="decimal" step="0.5" data-set-field="w" data-ex="${esc(exName)}" data-idx="${idx}" value="${toDisplayWeight(s.w)}">
-            <input type="number" inputmode="numeric" data-set-field="${kind === 'timed' ? 'sec' : 'r'}" data-ex="${esc(exName)}" data-idx="${idx}" value="${val2}">
-            <button class="rpe-btn ${s.rpe >= 9 ? 'high' : ''}" data-action="cycle-rpe" data-ex="${esc(exName)}" data-idx="${idx}" title="Cycle RPE">${rpeLabel}</button>
-            <button class="check-btn ${s.done ? 'checked' : ''}" data-action="toggle-done" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Complete set">✓</button>
-            <button class="del-set-btn" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Delete set">×</button>
+          <div class="swipe-row" data-swipe-type="set" data-ex="${esc(exName)}" data-idx="${idx}">
+            <div class="swipe-actions">
+              <button type="button" class="swipe-act-btn dup" data-action="dup-set" data-ex="${esc(exName)}" data-idx="${idx}">Dup</button>
+              <button type="button" class="swipe-act-btn del" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}">Del</button>
+            </div>
+            <div class="swipe-content set-grid set-row ${s.done ? 'done' : ''} ${isTarget ? 'target-row' : ''} ${prCls}" data-select-set="${idx}" data-ex="${esc(exName)}">
+              <button class="set-type-btn ${sType}" data-action="cycle-type" data-ex="${esc(exName)}" data-idx="${idx}" title="Tap to cycle set type (W / WU / D / F)">${idx + 1}${typeSuffix ? `·${typeSuffix}` : ''}</button>
+              <span class="num muted prev-cell">${prevSet}</span>
+              <input type="number" inputmode="decimal" step="0.5" data-set-field="w" data-ex="${esc(exName)}" data-idx="${idx}" value="${toDisplayWeight(s.w)}">
+              <input type="number" inputmode="numeric" data-set-field="${kind === 'timed' ? 'sec' : 'r'}" data-ex="${esc(exName)}" data-idx="${idx}" value="${val2}">
+              <button class="rpe-btn ${s.rpe >= 9 ? 'high' : ''}" data-action="cycle-rpe" data-ex="${esc(exName)}" data-idx="${idx}" title="Cycle RPE">${rpeLabel}</button>
+              <button class="check-btn ${s.done ? 'checked' : ''} ${drawCls}" data-action="toggle-done" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Complete set">${CHECK_SVG}</button>
+              <button class="del-set-btn" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Delete set">×</button>
+            </div>
           </div>
         `;
       }).join('')}
@@ -788,16 +1053,16 @@ function viewWorkout() {
           <div id="session-elapsed" class="num" style="font-weight:700;font-size:16px">${formatDur(elapsed)}</div>
         </div>
         ${isRunning
-          ? `<button class="danger sm fixed" data-action="reset-workout">Reset</button>
+          ? `<button class="danger sm fixed" data-action="reset-workout" data-hold="reset-workout" data-hold-label="Hold to reset">Reset</button>
              <button class="primary sm fixed" data-action="finish-workout">Finish Workout</button>`
-          : `${elapsed > 0 ? `<button class="danger sm fixed" data-action="reset-workout">Reset</button>` : ''}
+          : `${elapsed > 0 ? `<button class="danger sm fixed" data-action="reset-workout" data-hold="reset-workout" data-hold-label="Hold to reset">Reset</button>` : ''}
              <button class="ghost sm fixed" data-action="start-workout">${elapsed > 0 ? 'Resume' : 'Start Timer'}</button>
              ${state.logs.some((l) => l.d === date && l.sets.length) ? `<button class="ghost sm fixed" data-action="open-summary">Summary</button>` : ''}`
         }
       </div>
     </div>
 
-    <div class="pill-bar">
+    <div class="pill-bar" data-glide-id="split-day">
       <button class="pill ${ui.splitDay === '' ? 'active' : ''}" data-action="pick-split" data-sd="">Free</button>
       ${state.sp.map((s, si) => s.days.map((d, di) => {
         const val = `${si}:${di}`;
@@ -820,7 +1085,7 @@ function viewWorkout() {
       `;
     })() : ''}
 
-    <div style="margin-top:8px">
+    <div class="ex-list-wrap" id="workout-ex-list" style="margin-top:8px">
       ${list.map((exName, i) => {
         const log = state.logs.find((l) => l.d === date && l.ex === exName);
         const count = log ? log.sets.length : 0;
@@ -830,17 +1095,20 @@ function viewWorkout() {
         const kind = getExKind(exName);
         const kindTag = kind === 'bodyweight' ? ' · BW' : kind === 'timed' ? ' · Timed' : '';
         return `
-          <div class="ex-card ${isOpen ? 'open' : ''} ${ssGroup ? 'superset' : ''}">
-            <button class="ex-header" data-action="toggle-ex" data-ex="${esc(exName)}">
-              <div class="ex-header-left">
-                <span class="ex-title">
-                  ${ssGroup ? `<span class="ss-tag">SS ${esc(ssGroup)}</span>` : ''}
-                  ${esc(exName)}
-                </span>
-                <span class="ex-meta">${esc(getMuscle(exName) || 'Custom')}${kindTag}</span>
-              </div>
-              <span class="ex-badge ${count ? 'has-sets' : ''}">${count ? `${doneCount}/${count} sets` : 'Log'}</span>
-            </button>
+          <div class="ex-card ${isOpen ? 'open' : ''} ${ssGroup ? 'superset' : ''}" data-ex-card="${esc(exName)}" data-ex-idx="${i}">
+            <div class="ex-header-wrap">
+              <button type="button" class="drag-handle" data-drag-handle="1" aria-label="Drag to reorder ${esc(exName)}" title="Drag to reorder">⋮⋮</button>
+              <button class="ex-header" data-action="toggle-ex" data-ex="${esc(exName)}" style="padding-left:4px">
+                <div class="ex-header-left">
+                  <span class="ex-title">
+                    ${ssGroup ? `<span class="ss-tag">SS ${esc(ssGroup)}</span>` : ''}
+                    ${esc(exName)}
+                  </span>
+                  <span class="ex-meta">${esc(getMuscle(exName) || 'Custom')}${kindTag}</span>
+                </div>
+                <span class="ex-badge ${count ? 'has-sets' : ''}">${count ? `${doneCount}/${count} sets` : 'Log'}</span>
+              </button>
+            </div>
             ${isOpen ? renderExercisePanel(exName, i, list.length) : ''}
           </div>
         `;
@@ -948,13 +1216,13 @@ function renderExLibraryRows() {
   const items = getFilteredLibraryList();
   if (!items.length) return '<p class="muted">No exercises match your filter.</p>';
   return items.map((e) => `
-    <div class="row" style="padding:7px 0;border-bottom:1px solid var(--border)">
+    <div class="row ex-lib-row" style="padding:7px 0;border-bottom:1px solid var(--border)">
       <div>
         <b>${esc(e.n)}</b>
         <span class="muted">(${esc(e.m)}${e.kind && e.kind !== 'weighted' ? ` · ${e.kind}` : ''}${e.restSec ? ` · ${e.restSec}s` : ''})</span>
       </div>
       <button class="ghost sm fixed" data-action="edit-ex" data-idx="${e.idx}">Edit</button>
-      <button class="danger sm fixed" data-action="del-ex" data-idx="${e.idx}">×</button>
+      <button class="danger sm fixed" data-action="del-ex" data-hold="del-ex" data-hold-label="Hold to delete" data-idx="${e.idx}" title="Hold to delete">×</button>
     </div>
   `).join('');
 }
@@ -967,11 +1235,11 @@ function viewSplits() {
     </div>
     <div style="margin-top:10px">
       ${state.sp.map((s, i) => `
-        <div class="card">
+        <div class="card split-card">
           <div class="row" style="margin-bottom:6px">
             <b>${esc(s.n)}</b>
             <button class="ghost sm fixed" data-action="edit-split" data-idx="${i}">Edit</button>
-            <button class="danger sm fixed" data-action="del-split" data-idx="${i}">Delete</button>
+            <button class="danger sm fixed" data-action="del-split" data-hold="del-split" data-hold-label="Hold to delete" data-idx="${i}">Delete</button>
           </div>
           ${s.days.map((d) => `<p class="muted" style="margin-top:3px"><b>${esc(d.n)}:</b> ${esc(d.e.join(', '))}</p>`).join('')}
         </div>
@@ -983,7 +1251,7 @@ function viewSplits() {
       <button class="ghost sm fixed" data-action="open-new-ex">+ New</button>
     </div>
     <div class="row" style="margin-top:8px">
-      <input type="search" placeholder="Search exercises..." data-search="ex-lib" value="${esc(ui.exLibSearch)}">
+      ${renderSearchExpand('ex-lib', 'Search exercises...', ui.exLibSearch)}
       <select class="fixed" style="width:125px" data-change="ex-lib-muscle">
         <option value="ALL">All Muscles</option>
         ${[...MUSCLES, 'Deadlift'].map((m) => `<option value="${m}" ${ui.exLibMuscle === m ? 'selected' : ''}>${m}</option>`).join('')}
@@ -1245,7 +1513,7 @@ function renderMuscleGroupCard(groupData, mode) {
 function viewProgress() {
   const sub = ui.progressSub;
   const subNav = `
-    <div class="pill-bar" style="margin-bottom:8px">
+    <div class="pill-bar" data-glide-id="prog-sub" style="margin-bottom:8px">
       <button class="pill ${sub === 'charts' ? 'active' : ''}" data-action="prog-sub" data-sub="charts">Charts</button>
       <button class="pill ${sub === 'prs' ? 'active' : ''}" data-action="prog-sub" data-sub="prs">PR Wall</button>
       <button class="pill ${sub === 'muscle' ? 'active' : ''}" data-action="prog-sub" data-sub="muscle">Muscle Sets</button>
@@ -1255,9 +1523,11 @@ function viewProgress() {
 
   if (sub === 'prs') {
     return `
-      <h2>Personal Records</h2>
+      <div class="row" style="margin-top:16px;margin-bottom:10px">
+        <h2 style="margin:0">Personal Records</h2>
+        ${renderSearchExpand('pr', 'Search PRs...', ui.prSearch)}
+      </div>
       ${subNav}
-      <input type="search" placeholder="Search PRs..." data-search="pr" value="${esc(ui.prSearch)}" style="margin-bottom:10px">
       <div id="pr-wall-list">${renderPRWallList()}</div>
     `;
   }
@@ -1338,15 +1608,20 @@ function viewProgress() {
       <div class="card">
         <h3 style="margin-top:0">Recent Entries</h3>
         ${sorted.length ? sorted.slice(0, 15).map((b, i) => `
-          <div class="row" style="padding:7px 0;border-top:1px solid var(--border)">
-            <div>
-              <b class="num">${esc(b.d)}</b>
-              ${b.weightKg ? `<span class="num" style="margin-left:8px">${toDisplayWeight(b.weightKg)} ${u}</span>` : ''}
-              <div class="muted num" style="font-size:12px">
-                ${[b.waistCm ? `Waist ${b.waistCm}cm` : '', b.chestCm ? `Chest ${b.chestCm}cm` : '', b.armsCm ? `Arms ${b.armsCm}cm` : '', b.note ? esc(b.note) : ''].filter(Boolean).join(' · ') || '—'}
-              </div>
+          <div class="swipe-row body-swipe" data-swipe-type="body" data-date="${esc(b.d)}">
+            <div class="swipe-actions">
+              <button type="button" class="swipe-act-btn del" data-action="del-body-log" data-date="${esc(b.d)}" data-idx="${i}">Del</button>
             </div>
-            <button class="danger sm fixed" data-action="del-body-log" data-date="${esc(b.d)}" data-idx="${i}">×</button>
+            <div class="swipe-content row">
+              <div>
+                <b class="num">${esc(b.d)}</b>
+                ${b.weightKg ? `<span class="num" style="margin-left:8px">${toDisplayWeight(b.weightKg)} ${u}</span>` : ''}
+                <div class="muted num" style="font-size:12px">
+                  ${[b.waistCm ? `Waist ${b.waistCm}cm` : '', b.chestCm ? `Chest ${b.chestCm}cm` : '', b.armsCm ? `Arms ${b.armsCm}cm` : '', b.note ? esc(b.note) : ''].filter(Boolean).join(' · ') || '—'}
+                </div>
+              </div>
+              <button class="danger sm fixed" data-action="del-body-log" data-date="${esc(b.d)}" data-idx="${i}">×</button>
+            </div>
           </div>
         `).join('') : '<p class="muted">No body measurements logged yet.</p>'}
       </div>
@@ -1364,7 +1639,7 @@ function viewProgress() {
   return `
     <h2>Progress</h2>
     ${subNav}
-    <div class="pill-bar" style="margin-bottom:10px">
+    <div class="pill-bar" data-glide-id="chart-mode" style="margin-bottom:10px">
       <button class="pill ${mode === 'pct' ? 'active' : ''}" data-action="chart-mode" data-mode="pct">% Strength Gain</button>
       <button class="pill ${mode === '1rm' ? 'active' : ''}" data-action="chart-mode" data-mode="1rm">Est. 1RM (${u})</button>
       <button class="pill ${mode === 'top' ? 'active' : ''}" data-action="chart-mode" data-mode="top">Top Set (${u})</button>
@@ -1511,8 +1786,8 @@ function viewModal() {
             <h2 style="margin:0">Add Exercise</h2>
             <button class="ghost sm fixed" data-action="open-new-ex">+ New</button>
           </div>
-          <input type="search" placeholder="Search by name or muscle..." data-search="ex-picker" value="${esc(ui.exPickerSearch)}" autofocus>
-          <div class="pill-bar" style="margin:8px 0">
+          ${renderSearchExpand('ex-picker', 'Search by name or muscle...', ui.exPickerSearch)}
+          <div class="pill-bar" data-glide-id="picker-muscle" style="margin:8px 0">
             <button class="pill ${ui.exPickerMuscle === 'ALL' ? 'active' : ''}" data-action="picker-muscle" data-m="ALL">All</button>
             ${[...MUSCLES, 'Deadlift'].map((m) => `<button class="pill ${ui.exPickerMuscle === m ? 'active' : ''}" data-action="picker-muscle" data-m="${m}">${m}</button>`).join('')}
           </div>
@@ -1661,7 +1936,7 @@ function viewModal() {
             <button class="primary fixed" data-action="add-protein-custom">Add</button>
           </div>
           <div class="row">
-            ${pToday > 0 ? `<button class="danger sm" data-action="reset-protein">Reset</button>` : ''}
+            ${pToday > 0 ? `<button class="danger sm" data-action="reset-protein" data-hold="reset-protein" data-hold-label="Hold to reset">Reset</button>` : ''}
             <button class="ghost" data-action="close-modal">Close</button>
           </div>
         </div>
@@ -1691,8 +1966,24 @@ function render(resetScroll = false) {
     settings: viewSettings
   };
 
-  $('#app').innerHTML = views[ui.tab]();
-  $('#modal').innerHTML = viewModal();
+  const appEl = $('#app');
+  appEl.innerHTML = views[ui.tab]();
+  if (motion.tabDir) {
+    const cls = motion.tabDir === 'right' ? 'tab-enter-right' : 'tab-enter-left';
+    appEl.classList.remove('tab-enter-right', 'tab-enter-left');
+    void appEl.offsetWidth;
+    appEl.classList.add(cls);
+    motion.tabDir = null;
+  }
+
+  const modalEl = $('#modal');
+  modalEl.innerHTML = viewModal();
+  const card = modalEl.querySelector('.modal-card');
+  if (card) {
+    card.style.setProperty('--ox', `${motion.modalOrigin.x}%`);
+    card.style.setProperty('--oy', `${motion.modalOrigin.y}%`);
+  }
+
   const pTarget = state.protein?.target || 150;
   const pToday = state.protein?.logs?.[ui.activeDate] || 0;
   const pDone = pToday >= pTarget;
@@ -1705,9 +1996,18 @@ function render(resetScroll = false) {
     `<button data-action="tab" data-tab="${key}" class="${ui.tab === key ? 'active' : ''}">${icon}<span>${label}</span></button>`
   ).join('');
 
+  if (motion.squashAction) {
+    const target = document.querySelector(motion.squashAction);
+    if (target) triggerSquash(target);
+    motion.squashAction = null;
+  }
+  motion.lastCheckedKey = null;
+  motion.lastPRKey = null;
+
   updateWakeButton();
   syncStatusBar();
   syncSessionTicker();
+  requestAnimationFrame(() => syncGlideIndicators());
   window.scrollTo(0, scrollY);
 }
 
@@ -1757,6 +2057,7 @@ async function exportCSV() {
   const csv = rows.map((r) => r.join(',')).join('\n');
   const ok = await exportFile(csv, `ironlog-export-${today()}.csv`, 'text/csv');
   if (ok) toast('CSV exported');
+  return ok;
 }
 
 function buildWorkoutSummary(date) {
@@ -1796,6 +2097,32 @@ document.addEventListener('focusin', (e) => {
 });
 
 document.addEventListener('click', async (e) => {
+  const toastAct = e.target.closest('[data-toast-action]');
+  if (toastAct && motion.undoFn) {
+    const fn = motion.undoFn;
+    motion.undoFn = null;
+    clearTimeout(motion.toastTimer);
+    const t = $('#toast');
+    if (t) t.remove();
+    haptic(12);
+    await fn();
+    return;
+  }
+
+  // Close open swipe row if tapping outside it
+  if (motion.openSwipe && !e.target.closest('.swipe-row.is-open')) {
+    const sc = motion.openSwipe.querySelector('.swipe-content');
+    if (sc) sc.style.transform = '';
+    motion.openSwipe.classList.remove('is-open');
+    motion.openSwipe = null;
+  }
+
+  if (Date.now() < motion.skipClickUntil) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
+
   const btn = e.target.closest('[data-action]');
   if (!btn) {
     const row = e.target.closest('[data-select-set]');
@@ -1807,18 +2134,66 @@ document.addEventListener('click', async (e) => {
   const idx = Number(btn.dataset.idx);
   const exName = btn.dataset.ex;
 
+  // Hold-to-confirm guard: short taps give a helpful hint instead of instant destructive delete
+  if (btn.dataset.hold && !btn.dataset.holdConfirmed) {
+    const hint = btn.dataset.holdLabel || 'Hold to confirm';
+    triggerSquash(btn);
+    toast(hint, { duration: 1500 });
+    return;
+  }
+  if (btn.dataset.holdConfirmed) delete btn.dataset.holdConfirmed;
+
+  if (action === 'toggle-search') {
+    const key = btn.dataset.key;
+    const wrap = btn.closest('.search-expand');
+    const inp = wrap?.querySelector('input[type="search"]');
+    const isOpen = wrap?.classList.contains('is-open');
+    if (isOpen && (!inp || !inp.value)) {
+      motion.searchOpen[key] = false;
+      wrap?.classList.remove('is-open');
+      inp?.blur();
+    } else {
+      motion.searchOpen[key] = true;
+      wrap?.classList.add('is-open');
+      setTimeout(() => inp?.focus(), 60);
+    }
+    return;
+  }
+  if (action === 'clear-search') {
+    const key = btn.dataset.key;
+    const wrap = btn.closest('.search-expand');
+    const inp = wrap?.querySelector('input[type="search"]');
+    if (inp) inp.value = '';
+    wrap?.classList.remove('has-value');
+    if (key === 'pr') {
+      ui.prSearch = '';
+      const box = $('#pr-wall-list');
+      if (box) box.innerHTML = renderPRWallList();
+    } else if (key === 'ex-lib') {
+      ui.exLibSearch = '';
+      const box = $('#ex-lib-list');
+      if (box) box.innerHTML = renderExLibraryRows();
+    } else if (key === 'ex-picker') {
+      ui.exPickerSearch = '';
+      const box = $('#ex-picker-list');
+      if (box) box.innerHTML = renderExPickerItems();
+    }
+    inp?.focus();
+    return;
+  }
+
   if (action === 'tab') {
-    ui.tab = btn.dataset.tab;
-    ui.openEx = null;
-    render(true);
+    switchTab(btn.dataset.tab, true);
     return;
   }
   if (action === 'toggle-theme') {
-    state.theme = state.theme === 'dark' ? 'light' : 'dark';
-    await save();
+    triggerSquash(btn);
+    toggleThemeWithWipe(btn);
     return;
   }
   if (action === 'toggle-wake') {
+    haptic(10);
+    motion.squashAction = '#wake-btn';
     state.keepAwake = !state.keepAwake;
     await syncWakeLock();
     toast(state.keepAwake ? 'Screen will stay awake' : 'Screen sleep restored');
@@ -1826,6 +2201,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'open-plate-calc') {
+    recordModalOrigin(btn);
     ui.plateTargetDisp = btn.dataset.weight ? Number(btn.dataset.weight) : (state.unit === 'lbs' ? 135 : 60);
     ui.plateBarDisp = state.unit === 'lbs' ? 45 : 20;
     ui.modal = 'plates';
@@ -1833,18 +2209,21 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'start-workout') {
+    haptic(12);
     ensureSessionStarted(ui.activeDate);
     await save();
     return;
   }
   if (action === 'reset-workout') {
-    if (!confirm('Reset workout timer to 00:00?')) return;
+    haptic([15, 25, 15]);
     delete state.sessions[ui.activeDate];
     toast('Workout timer reset');
     await save();
     return;
   }
   if (action === 'finish-workout') {
+    haptic([15, 40, 20]);
+    recordModalOrigin(btn);
     const sess = state.sessions[ui.activeDate] || {};
     if (sess.activeStart) {
       sess.durationSec = (sess.durationSec || 0) + Math.max(0, Math.floor((Date.now() - sess.activeStart) / 1000));
@@ -1857,18 +2236,21 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'open-summary') {
+    recordModalOrigin(btn);
     ui.summaryData = buildWorkoutSummary(ui.activeDate);
     ui.modal = 'summary';
     render();
     return;
   }
   if (action === 'pick-split') {
+    haptic(6);
     ui.splitDay = btn.dataset.sd;
     ui.openEx = null;
     render();
     return;
   }
   if (action === 'toggle-ex') {
+    haptic(6);
     ui.openEx = ui.openEx === exName ? null : exName;
     ui.activeSetIdx = null;
     render();
@@ -1916,23 +2298,27 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'remove-ex-today') {
     const date = ui.activeDate;
-    const log = state.logs.find((l) => l.d === date && l.ex === exName);
-    if (log && log.sets.length && !confirm(`Remove "${exName}" and its ${log.sets.length} set(s) from ${date}?`)) return;
-    ui.extraEx = ui.extraEx.filter((x) => x !== exName);
-    if (log) state.logs.splice(state.logs.indexOf(log), 1);
-    if (state.exOrder[date]) state.exOrder[date] = state.exOrder[date].filter((x) => x !== exName);
-    if (state.supersets[date]?.[exName]) {
-      const grp = state.supersets[date][exName];
-      delete state.supersets[date][exName];
-      const rem = Object.keys(state.supersets[date]).filter((k) => state.supersets[date][k] === grp);
-      if (rem.length <= 1) rem.forEach((k) => delete state.supersets[date][k]);
-    }
-    state.hiddenEx[date] = state.hiddenEx[date] || [];
-    if (!state.hiddenEx[date].includes(exName)) state.hiddenEx[date].push(exName);
-    if (ui.openEx === exName) ui.openEx = null;
-    ui.activeSetIdx = null;
-    toast(`Removed ${exName}`);
-    await save();
+    const cardEl = btn.closest('.ex-card');
+    const doRemove = async () => {
+      const log = state.logs.find((l) => l.d === date && l.ex === exName);
+      ui.extraEx = ui.extraEx.filter((x) => x !== exName);
+      if (log) state.logs.splice(state.logs.indexOf(log), 1);
+      if (state.exOrder[date]) state.exOrder[date] = state.exOrder[date].filter((x) => x !== exName);
+      if (state.supersets[date]?.[exName]) {
+        const grp = state.supersets[date][exName];
+        delete state.supersets[date][exName];
+        const rem = Object.keys(state.supersets[date]).filter((k) => state.supersets[date][k] === grp);
+        if (rem.length <= 1) rem.forEach((k) => delete state.supersets[date][k]);
+      }
+      state.hiddenEx[date] = state.hiddenEx[date] || [];
+      if (!state.hiddenEx[date].includes(exName)) state.hiddenEx[date].push(exName);
+      if (ui.openEx === exName) ui.openEx = null;
+      ui.activeSetIdx = null;
+      haptic([12, 20]);
+      toast(`Removed ${exName}`);
+      await save();
+    };
+    collapseAndRemove(cardEl, doRemove);
     return;
   }
   if (action === 'copy-last-week') {
@@ -2024,10 +2410,18 @@ document.addEventListener('click', async (e) => {
     const set = log.sets[idx];
     set.done = !set.done;
     if (set.done) {
+      motion.lastCheckedKey = `${ui.activeDate}|${exName}|${idx}`;
+      haptic([12, 24]);
       if (ui.activeDate === today()) ensureSessionStarted(ui.activeDate);
       const prMsg = checkPRs(exName, set, log);
-      if (prMsg) toast(prMsg);
+      if (prMsg) {
+        motion.lastPRKey = `${ui.activeDate}|${exName}|${idx}`;
+        haptic([20, 40, 20, 40, 30]);
+        toast(prMsg, { isPR: true, duration: 3400 });
+      }
       startRest(getExRest(exName));
+    } else {
+      haptic(6);
     }
     await save();
     return;
@@ -2035,6 +2429,8 @@ document.addEventListener('click', async (e) => {
   if (action === 'cycle-type') {
     const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
     if (!log || !log.sets[idx]) return;
+    haptic(6);
+    motion.squashAction = `[data-action="cycle-type"][data-ex="${exName.replace(/"/g, '\\"')}"][data-idx="${idx}"]`;
     const cur = log.sets[idx].type || 'working';
     log.sets[idx].type = SET_TYPES[(SET_TYPES.indexOf(cur) + 1) % SET_TYPES.length];
     await save();
@@ -2043,18 +2439,50 @@ document.addEventListener('click', async (e) => {
   if (action === 'cycle-rpe') {
     const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
     if (!log || !log.sets[idx]) return;
+    haptic(6);
+    motion.squashAction = `[data-action="cycle-rpe"][data-ex="${exName.replace(/"/g, '\\"')}"][data-idx="${idx}"]`;
     const cur = log.sets[idx].rpe ?? null;
     log.sets[idx].rpe = RPE_STEPS[(RPE_STEPS.indexOf(cur) + 1) % RPE_STEPS.length];
     await save();
     return;
   }
-  if (action === 'del-set') {
+  if (action === 'dup-set') {
     const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
-    if (!log) return;
-    log.sets.splice(idx, 1);
-    if (!log.sets.length) state.logs.splice(state.logs.indexOf(log), 1);
-    ui.activeSetIdx = null;
+    if (!log || !log.sets[idx]) return;
+    const clone = { ...log.sets[idx], done: false };
+    log.sets.splice(idx + 1, 0, clone);
+    ui.activeSetIdx = idx + 1;
+    haptic(10);
+    toast('Set duplicated', { duration: 1500 });
     await save();
+    return;
+  }
+  if (action === 'del-set') {
+    const date = ui.activeDate;
+    const rowEl = btn.closest('.swipe-row');
+    const doDel = async () => {
+      const log = state.logs.find((l) => l.d === date && l.ex === exName);
+      if (!log || !log.sets[idx]) return;
+      const removedSet = { ...log.sets[idx] };
+      const savedNote = log.note || '';
+      log.sets.splice(idx, 1);
+      if (!log.sets.length) state.logs.splice(state.logs.indexOf(log), 1);
+      ui.activeSetIdx = null;
+      motion.openSwipe = null;
+      haptic(10);
+      toast('Set deleted', {
+        actionLabel: 'Undo',
+        duration: 4200,
+        onAction: async () => {
+          const targetLog = getOrCreateLog(date, exName);
+          if (!targetLog.note && savedNote) targetLog.note = savedNote;
+          targetLog.sets.splice(Math.min(idx, targetLog.sets.length), 0, removedSet);
+          await save();
+        }
+      });
+      await save();
+    };
+    collapseAndRemove(rowEl, doDel);
     return;
   }
   if (action === 'rt-minus') {
@@ -2119,13 +2547,16 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'open-ex-picker') {
+    recordModalOrigin(btn);
     ui.exPickerSearch = '';
     ui.exPickerMuscle = 'ALL';
+    motion.searchOpen['ex-picker'] = false;
     ui.modal = 'ex-picker';
     render();
     return;
   }
   if (action === 'picker-muscle') {
+    haptic(6);
     ui.exPickerMuscle = btn.dataset.m;
     render();
     return;
@@ -2137,28 +2568,36 @@ document.addEventListener('click', async (e) => {
     }
     ui.openEx = exName;
     ui.activeSetIdx = null;
-    ui.modal = null;
-    await save();
+    haptic(10);
+    closeModalSmooth();
+    await DB.set(state);
+    scheduleAutoBackup();
     return;
   }
   if (action === 'open-new-ex') {
+    recordModalOrigin(btn);
     ui.editExIdx = null;
     ui.modal = 'ex';
     render();
     return;
   }
   if (action === 'edit-ex') {
+    recordModalOrigin(btn);
     ui.editExIdx = idx;
     ui.modal = 'ex';
     render();
     return;
   }
   if (action === 'del-ex') {
-    if (!confirm('Delete this exercise from your library?')) return;
-    const removed = state.ex[idx];
-    state.ex.splice(idx, 1);
-    if (removed && ui.openEx === removed.n) ui.openEx = null;
-    await save();
+    const rowEl = btn.closest('.ex-lib-row');
+    collapseAndRemove(rowEl, async () => {
+      const removed = state.ex[idx];
+      state.ex.splice(idx, 1);
+      if (removed && ui.openEx === removed.n) ui.openEx = null;
+      haptic([12, 20]);
+      toast(removed ? `Deleted ${removed.n}` : 'Exercise deleted');
+      await save();
+    });
     return;
   }
   if (action === 'save-ex') {
@@ -2205,6 +2644,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'new-split') {
+    recordModalOrigin(btn);
     ui.editSplitIdx = null;
     ui.splitSearch = '';
     ui.draftSplit = { n: '', days: [{ n: '', e: [] }] };
@@ -2213,6 +2653,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'edit-split') {
+    recordModalOrigin(btn);
     ui.editSplitIdx = idx;
     ui.splitSearch = '';
     ui.draftSplit = JSON.parse(JSON.stringify(state.sp[idx]));
@@ -2221,14 +2662,18 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'del-split') {
-    if (!confirm('Delete this split? Your logged workouts stay.')) return;
-    state.sp.splice(idx, 1);
-    if (ui.splitDay) {
-      const [si, di] = ui.splitDay.split(':').map(Number);
-      if (si === idx) ui.splitDay = '';
-      else if (si > idx) ui.splitDay = `${si - 1}:${di}`;
-    }
-    await save();
+    const cardEl = btn.closest('.split-card');
+    collapseAndRemove(cardEl, async () => {
+      state.sp.splice(idx, 1);
+      if (ui.splitDay) {
+        const [si, di] = ui.splitDay.split(':').map(Number);
+        if (si === idx) ui.splitDay = '';
+        else if (si > idx) ui.splitDay = `${si - 1}:${di}`;
+      }
+      haptic([12, 20]);
+      toast('Split deleted');
+      await save();
+    });
     return;
   }
   if (action === 'add-draft-day') {
@@ -2261,11 +2706,11 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'close-modal') {
-    ui.modal = null;
-    render();
+    closeModalSmooth();
     return;
   }
   if (action === 'prog-sub') {
+    haptic(6);
     ui.progressSub = btn.dataset.sub;
     render(true);
     return;
@@ -2325,52 +2770,76 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'del-body-log') {
     const targetDate = btn.dataset.date;
-    state.bodyLogs = (state.bodyLogs || []).filter((b) => b.d !== targetDate);
-    await save();
+    const rowEl = btn.closest('.swipe-row');
+    collapseAndRemove(rowEl, async () => {
+      state.bodyLogs = (state.bodyLogs || []).filter((b) => b.d !== targetDate);
+      motion.openSwipe = null;
+      haptic(10);
+      await save();
+    });
     return;
   }
   if (action === 'set-unit') {
+    haptic(8);
+    motion.squashAction = `[data-action="set-unit"][data-unit="${btn.dataset.unit}"]`;
     state.unit = btn.dataset.unit;
     await save();
     return;
   }
   if (action === 'toggle-autobackup') {
+    haptic(8);
+    motion.squashAction = '[data-action="toggle-autobackup"]';
     state.autoBackup = !state.autoBackup;
     await save();
     return;
   }
   if (action === 'run-autobackup') {
-    const ok = await runAutoBackupNow(false);
-    if (!ok) toast('Could not write auto-backup');
-    else render();
+    await runWithBtnProgress(btn, async () => {
+      const ok = await runAutoBackupNow(false);
+      if (!ok) toast('Could not write auto-backup');
+      else render();
+      return ok;
+    }, 'Saved');
     return;
   }
   if (action === 'restore-autobackup') {
-    await restoreFromAutoBackup();
+    await runWithBtnProgress(btn, async () => {
+      await restoreFromAutoBackup();
+      return true;
+    }, 'Done');
     return;
   }
   if (action === 'export-json') {
-    const ok = await exportFile(JSON.stringify(state), `ironlog-backup-${today()}.json`, 'application/json');
-    if (ok) {
-      state.lastBackup = Date.now();
-      await save();
-      toast('Backup exported');
-    }
+    await runWithBtnProgress(btn, async () => {
+      const ok = await exportFile(JSON.stringify(state), `ironlog-backup-${today()}.json`, 'application/json');
+      if (ok) {
+        state.lastBackup = Date.now();
+        await save();
+        toast('Backup exported');
+      }
+      return ok;
+    }, 'Exported');
     return;
   }
   if (action === 'export-csv') {
-    await exportCSV();
+    await runWithBtnProgress(btn, async () => {
+      const ok = await exportCSV();
+      return ok !== false;
+    }, 'Exported');
     return;
   }
   if (action === 'open-ex-history') {
+    recordModalOrigin(btn);
     ui.historyEx = exName;
     ui.modal = 'ex-history';
     render();
     return;
   }
   if (action === 'toggle-day-tag') {
+    haptic(8);
     const d = btn.dataset.date;
     const tag = btn.dataset.tag;
+    motion.squashAction = `[data-action="toggle-day-tag"][data-tag="${tag}"]`;
     state.dayTags = state.dayTags || {};
     state.dayTags[d] = state.dayTags[d] === tag ? '' : tag;
     if (!state.dayTags[d]) delete state.dayTags[d];
@@ -2378,11 +2847,13 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'open-protein') {
+    recordModalOrigin(btn);
     ui.modal = 'protein';
     render();
     return;
   }
   if (action === 'add-protein') {
+    haptic(8);
     const g = Number(btn.dataset.g) || 0;
     state.protein = state.protein || { target: 150, logs: {} };
     state.protein.logs[ui.activeDate] = Math.max(0, (state.protein.logs[ui.activeDate] || 0) + g);
@@ -2393,14 +2864,16 @@ document.addEventListener('click', async (e) => {
     const inp = $('#protein-custom');
     const g = Number(inp?.value) || 0;
     if (g <= 0) return toast('Enter grams to add');
+    haptic(8);
     state.protein = state.protein || { target: 150, logs: {} };
     state.protein.logs[ui.activeDate] = Math.max(0, (state.protein.logs[ui.activeDate] || 0) + g);
     await save();
     return;
   }
   if (action === 'reset-protein') {
-    if (!confirm('Reset today\'s protein intake to 0g?')) return;
+    haptic([12, 20]);
     if (state.protein?.logs) delete state.protein.logs[ui.activeDate];
+    toast('Protein reset to 0g');
     await save();
     return;
   }
@@ -2427,38 +2900,46 @@ document.addEventListener('click', async (e) => {
     const url = ($('#cloud-url')?.value || state.cloudSync?.url || '').trim();
     if (!url) return toast('Enter a Cloud Sync URL first');
     state.cloudSync = { url };
-    try {
-      const res = await fetch(url, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(state)
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      state.lastBackup = Date.now();
-      await save();
-      toast('Synced to cloud');
-    } catch (err) {
-      toast(`Cloud push failed: ${err.message}`);
-    }
+    await runWithBtnProgress(btn, async () => {
+      try {
+        const res = await fetch(url, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(state)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        state.lastBackup = Date.now();
+        await save();
+        toast('Synced to cloud');
+        return true;
+      } catch (err) {
+        toast(`Cloud push failed: ${err.message}`);
+        return false;
+      }
+    }, 'Synced');
     return;
   }
   if (action === 'cloud-pull') {
     const url = ($('#cloud-url')?.value || state.cloudSync?.url || '').trim();
     if (!url) return toast('Enter a Cloud Sync URL first');
     state.cloudSync = { url };
-    try {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (!data || !data.ex || !data.logs || !data.sp) throw new Error('Invalid backup data');
-      if (!confirm('Pulling from cloud will replace your current local data. Continue?')) return;
-      state = migrateState(data);
-      state.cloudSync = { url };
-      toast('Pulled from cloud');
-      await save();
-    } catch (err) {
-      toast(`Cloud pull failed: ${err.message}`);
-    }
+    await runWithBtnProgress(btn, async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (!data || !data.ex || !data.logs || !data.sp) throw new Error('Invalid backup data');
+        if (!confirm('Pulling from cloud will replace your current local data. Continue?')) return false;
+        state = migrateState(data);
+        state.cloudSync = { url };
+        toast('Pulled from cloud');
+        await save();
+        return true;
+      } catch (err) {
+        toast(`Cloud pull failed: ${err.message}`);
+        return false;
+      }
+    }, 'Pulled');
   }
 });
 
@@ -2588,6 +3069,10 @@ document.addEventListener('input', async (e) => {
   }
 
   const search = e.target.dataset.search;
+  if (search) {
+    const wrap = e.target.closest('.search-expand');
+    if (wrap) wrap.classList.toggle('has-value', Boolean(e.target.value));
+  }
   if (search === 'ex-picker') {
     ui.exPickerSearch = e.target.value;
     const box = $('#ex-picker-list');
@@ -2669,6 +3154,283 @@ function migrateState(s) {
   return s;
 }
 
+function setupFluidInteractions() {
+  // 1. Header translucent blur on scroll
+  const header = $('header');
+  const syncHeaderScroll = () => {
+    if (header) header.classList.toggle('scrolled', window.scrollY > 10);
+  };
+  window.addEventListener('scroll', syncHeaderScroll, { passive: true });
+  syncHeaderScroll();
+
+  // Keep glide indicators aligned on orientation/window resize
+  window.addEventListener('resize', () => {
+    requestAnimationFrame(() => syncGlideIndicators());
+  }, { passive: true });
+
+  // 2. Keyboard QoL: Escape closes modal, Enter submits custom protein
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && ui.modal) {
+      closeModalSmooth();
+    } else if (e.key === 'Enter' && e.target.id === 'protein-custom') {
+      const addBtn = $('[data-action="add-protein-custom"]');
+      if (addBtn) addBtn.click();
+    }
+  });
+
+  // 3. Hold-to-confirm on destructive buttons ([data-hold])
+  let holdTimer = null;
+  let holdTarget = null;
+  const HOLD_MS = 620;
+  const cancelHold = () => {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+    if (holdTarget) {
+      holdTarget.classList.remove('is-holding');
+      holdTarget.style.removeProperty('--hold-dur');
+      holdTarget = null;
+    }
+  };
+  document.addEventListener('pointerdown', (e) => {
+    const btn = e.target.closest('[data-hold]');
+    if (!btn || btn.disabled) return;
+    if (e.button != null && e.button !== 0) return;
+    cancelHold();
+    holdTarget = btn;
+    btn.style.setProperty('--hold-dur', `${HOLD_MS}ms`);
+    void btn.offsetWidth;
+    btn.classList.add('is-holding');
+    haptic(6);
+    holdTimer = setTimeout(() => {
+      const target = holdTarget;
+      cancelHold();
+      if (!target || !target.isConnected) return;
+      haptic([16, 20]);
+      target.dataset.holdConfirmed = '1';
+      target.click();
+    }, HOLD_MS);
+  });
+  document.addEventListener('pointerup', cancelHold);
+  document.addEventListener('pointercancel', cancelHold);
+  document.addEventListener('pointerleave', (e) => {
+    if (holdTarget && e.target === holdTarget) cancelHold();
+  });
+
+  // 4. Drag-Lift reordering for workout exercise cards (.drag-handle)
+  let drag = null;
+  const cleanupDrag = () => {
+    if (!drag) return;
+    drag.cards.forEach((c) => {
+      c.classList.remove('is-dragging');
+      c.style.transform = '';
+      c.style.transition = '';
+    });
+    drag = null;
+  };
+  document.addEventListener('pointerdown', (e) => {
+    const handle = e.target.closest('[data-drag-handle]');
+    if (!handle) return;
+    const container = $('#workout-ex-list');
+    const card = handle.closest('.ex-card');
+    if (!container || !card) return;
+    const cards = [...container.querySelectorAll('.ex-card')];
+    if (cards.length < 2) return;
+    e.preventDefault();
+    const startIdx = cards.indexOf(card);
+    if (startIdx < 0) return;
+    const rects = cards.map((c) => c.getBoundingClientRect());
+    drag = {
+      handle,
+      card,
+      cards,
+      rects,
+      startIdx,
+      curIdx: startIdx,
+      startY: e.clientY,
+      pointerId: e.pointerId,
+      dragH: rects[startIdx].height + 10
+    };
+    try { handle.setPointerCapture(e.pointerId); } catch {}
+    card.classList.add('is-dragging');
+    card.style.transform = 'translate3d(0, 0, 0) scale(1.03)';
+    haptic(14);
+  });
+  document.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    e.preventDefault();
+    const dy = e.clientY - drag.startY;
+    drag.card.style.transform = `translate3d(0, ${dy}px, 0) scale(1.03)`;
+    const dragMid = drag.rects[drag.startIdx].top + drag.rects[drag.startIdx].height / 2 + dy;
+    let nextIdx = drag.startIdx;
+    for (let i = 0; i < drag.rects.length; i++) {
+      if (i === drag.startIdx) continue;
+      const mid = drag.rects[i].top + drag.rects[i].height / 2;
+      if (i < drag.startIdx && dragMid < mid) { nextIdx = Math.min(nextIdx, i); }
+      if (i > drag.startIdx && dragMid > mid) { nextIdx = Math.max(nextIdx, i); }
+    }
+    if (nextIdx !== drag.curIdx) {
+      drag.curIdx = nextIdx;
+      haptic(6);
+    }
+    drag.cards.forEach((c, i) => {
+      if (i === drag.startIdx) return;
+      let shift = 0;
+      if (drag.startIdx < drag.curIdx && i > drag.startIdx && i <= drag.curIdx) shift = -drag.dragH;
+      else if (drag.startIdx > drag.curIdx && i >= drag.curIdx && i < drag.startIdx) shift = drag.dragH;
+      c.style.transform = shift ? `translate3d(0, ${shift}px, 0)` : '';
+    });
+  }, { passive: false });
+  const finishDrag = async (e) => {
+    if (!drag || (e && e.pointerId !== drag.pointerId)) return;
+    const { startIdx, curIdx, cards } = drag;
+    const names = cards.map((c) => c.dataset.exCard);
+    motion.skipClickUntil = Date.now() + 180;
+    cleanupDrag();
+    if (startIdx !== curIdx) {
+      const [moved] = names.splice(startIdx, 1);
+      names.splice(curIdx, 0, moved);
+      state.exOrder[ui.activeDate] = names;
+      haptic(10);
+      await save();
+    }
+  };
+  document.addEventListener('pointerup', finishDrag);
+  document.addEventListener('pointercancel', finishDrag);
+
+  // 5. Swipe Actions (.swipe-row) & 6. Swipe to Change Tabs (#app)
+  let swipe = null;
+  let tabSwipe = null;
+
+  document.addEventListener('touchstart', (e) => {
+    if (drag || e.touches.length !== 1) return;
+    const t = e.touches[0];
+
+    // Priority A: Swipe Action Row
+    const row = e.target.closest('.swipe-row');
+    if (row && !e.target.closest('input, button[data-action="dup-set"], button[data-action="del-set"], button[data-action="del-body-log"]')) {
+      const content = row.querySelector('.swipe-content');
+      const actions = row.querySelector('.swipe-actions');
+      if (content && actions) {
+        if (motion.openSwipe && motion.openSwipe !== row) {
+          const prevC = motion.openSwipe.querySelector('.swipe-content');
+          if (prevC) prevC.style.transform = '';
+          motion.openSwipe.classList.remove('is-open');
+          motion.openSwipe = null;
+        }
+        swipe = {
+          row,
+          content,
+          maxReveal: actions.offsetWidth || 104,
+          startX: t.clientX,
+          startY: t.clientY,
+          baseX: row.classList.contains('is-open') ? -(actions.offsetWidth || 104) : 0,
+          dx: 0,
+          locked: null
+        };
+        return;
+      }
+    }
+
+    // Priority B: Swipe to Change Tabs (skip horizontal scrollers, inputs, charts, modals, drag handles)
+    if (ui.modal) return;
+    if (!e.target.closest('#app')) return;
+    if (e.target.closest('.pill-bar, .swipe-row, .drag-handle, input, select, textarea, svg, .plate-visual')) return;
+    tabSwipe = {
+      startX: t.clientX,
+      startY: t.clientY,
+      startTime: Date.now(),
+      dx: 0,
+      locked: null
+    };
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+
+    if (swipe) {
+      const dx = t.clientX - swipe.startX;
+      const dy = t.clientY - swipe.startY;
+      if (!swipe.locked) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        swipe.locked = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+        if (swipe.locked === 'x') swipe.row.classList.add('is-swiping');
+      }
+      if (swipe.locked !== 'x') return;
+      let next = swipe.baseX + dx;
+      if (next > 0) next = next * 0.22; // rubber band right
+      if (next < -swipe.maxReveal) next = -swipe.maxReveal + (next + swipe.maxReveal) * 0.28; // rubber band left
+      swipe.dx = next;
+      swipe.content.style.transform = `translate3d(${next}px, 0, 0)`;
+      return;
+    }
+
+    if (tabSwipe) {
+      const dx = t.clientX - tabSwipe.startX;
+      const dy = t.clientY - tabSwipe.startY;
+      if (!tabSwipe.locked) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        tabSwipe.locked = Math.abs(dx) > Math.abs(dy) * 1.25 ? 'x' : 'y';
+      }
+      if (tabSwipe.locked !== 'x') return;
+      const curIdx = TAB_ORDER.indexOf(ui.tab);
+      const atEdge = (curIdx === 0 && dx > 0) || (curIdx === TAB_ORDER.length - 1 && dx < 0);
+      tabSwipe.dx = atEdge ? dx * 0.22 : Math.max(-110, Math.min(110, dx * 0.55));
+      const appEl = $('#app');
+      if (appEl) {
+        appEl.style.transition = 'none';
+        appEl.style.transform = `translate3d(${tabSwipe.dx}px, 0, 0)`;
+      }
+    }
+  }, { passive: true });
+
+  const endTouch = () => {
+    if (swipe) {
+      const { row, content, maxReveal, dx, locked } = swipe;
+      row.classList.remove('is-swiping');
+      if (locked === 'x') {
+        motion.skipClickUntil = Date.now() + 180;
+        if (dx < -maxReveal * 0.42) {
+          content.style.transform = `translate3d(${-maxReveal}px, 0, 0)`;
+          row.classList.add('is-open');
+          motion.openSwipe = row;
+          haptic(6);
+        } else {
+          content.style.transform = '';
+          row.classList.remove('is-open');
+          if (motion.openSwipe === row) motion.openSwipe = null;
+        }
+      }
+      swipe = null;
+    }
+
+    if (tabSwipe) {
+      const { dx, locked, startTime } = tabSwipe;
+      const appEl = $('#app');
+      if (appEl) {
+        appEl.style.transition = '';
+        appEl.style.transform = '';
+      }
+      if (locked === 'x') {
+        const dt = Math.max(1, Date.now() - startTime);
+        const fast = Math.abs(dx) > 26 && Math.abs(dx) / dt > 0.22;
+        const far = Math.abs(dx) > 46;
+        const curIdx = TAB_ORDER.indexOf(ui.tab);
+        if ((far || fast) && dx < 0 && curIdx < TAB_ORDER.length - 1) {
+          motion.skipClickUntil = Date.now() + 160;
+          switchTab(TAB_ORDER[curIdx + 1], true);
+        } else if ((far || fast) && dx > 0 && curIdx > 0) {
+          motion.skipClickUntil = Date.now() + 160;
+          switchTab(TAB_ORDER[curIdx - 1], true);
+        }
+      }
+      tabSwipe = null;
+    }
+  };
+  document.addEventListener('touchend', endTouch, { passive: true });
+  document.addEventListener('touchcancel', endTouch, { passive: true });
+}
+
 (async () => {
   state = await DB.get();
   if (!state) {
@@ -2700,6 +3462,7 @@ function migrateState(s) {
     await DB.set(state);
   }
   setupAndroidBackButton();
+  setupFluidInteractions();
   await syncWakeLock();
   render();
 })();

@@ -935,3 +935,601 @@ body:has(#rest-timer:not([hidden])) .protein-fab {
 [hidden] {
   display: none !important;
 }
+
+/* =========================================================
+   Fluid Motion, Gestures & QoL Micro-Interactions
+   ========================================================= */
+
+:root {
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snappy: cubic-bezier(0.2, 0.85, 0.25, 1);
+  --ease-exit: cubic-bezier(0.32, 0, 0.67, 0);
+}
+
+/* Sticky translucent header when scrolled */
+header {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  transition: background-color 0.2s ease, backdrop-filter 0.2s ease, border-color 0.2s ease, padding 0.2s ease;
+  border-bottom: 1px solid transparent;
+}
+
+header.scrolled {
+  background: rgba(13, 15, 18, 0.78);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom-color: var(--border);
+  padding-top: 10px;
+  padding-bottom: 8px;
+}
+
+:root.light header.scrolled {
+  background: rgba(244, 245, 247, 0.82);
+}
+
+/* Smooth theme fallback + View Transitions circular Dark Mode Wipe */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 9999;
+}
+
+html.theme-fade,
+html.theme-fade body,
+html.theme-fade .card,
+html.theme-fade .ex-card,
+html.theme-fade nav#nav,
+html.theme-fade header,
+html.theme-fade button,
+html.theme-fade input,
+html.theme-fade select {
+  transition: background-color 0.32s var(--ease-snappy), color 0.26s ease, border-color 0.26s ease !important;
+}
+
+/* Main tab swipe container */
+main#app {
+  will-change: transform, opacity;
+  overflow-x: clip;
+}
+
+main#app.tab-enter-right {
+  animation: tabEnterRight 0.28s var(--ease-spring) both;
+}
+
+main#app.tab-enter-left {
+  animation: tabEnterLeft 0.28s var(--ease-spring) both;
+}
+
+@keyframes tabEnterRight {
+  from { opacity: 0.4; transform: translate3d(28px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes tabEnterLeft {
+  from { opacity: 0.4; transform: translate3d(-28px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+/* Bottom Nav + Tab Pill Glide */
+nav#nav {
+  isolation: isolate;
+}
+
+.nav-glide {
+  position: absolute;
+  top: 6px;
+  bottom: calc(6px + env(safe-area-inset-bottom));
+  left: 0;
+  width: 0;
+  border-radius: 12px;
+  background: rgba(212, 242, 56, 0.12);
+  pointer-events: none;
+  z-index: -1;
+  transition: transform 0.36s var(--ease-spring), width 0.36s var(--ease-spring), opacity 0.2s ease;
+}
+
+:root.light .nav-glide {
+  background: rgba(29, 78, 216, 0.1);
+}
+
+nav#nav button svg {
+  transition: transform 0.28s var(--ease-spring);
+}
+
+nav#nav button.active svg {
+  transform: translateY(-1px) scale(1.08);
+}
+
+/* Pill Bar with sliding active pill thumb */
+.pill-bar {
+  position: relative;
+  isolation: isolate;
+}
+
+.pill-bar .pill {
+  position: relative;
+  z-index: 1;
+  transition: color 0.22s ease, border-color 0.22s ease, transform 0.14s ease, background-color 0.2s ease;
+}
+
+.pill-bar.has-glide .pill.active {
+  background: transparent;
+  border-color: transparent;
+}
+
+.pill-glide {
+  position: absolute;
+  top: 4px;
+  left: 0;
+  height: calc(100% - 12px);
+  width: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  z-index: 0;
+  pointer-events: none;
+  transition: transform 0.34s var(--ease-spring), width 0.34s var(--ease-spring);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+}
+
+/* Toggle Squash & Stretch */
+.is-squash {
+  animation: toggleSquash 0.34s var(--ease-spring);
+}
+
+@keyframes toggleSquash {
+  0% { transform: scale(1, 1); }
+  22% { transform: scale(0.84, 1.12); }
+  52% { transform: scale(1.1, 0.9); }
+  78% { transform: scale(0.97, 1.03); }
+  100% { transform: scale(1, 1); }
+}
+
+/* Hold-to-Confirm destructive buttons */
+[data-hold] {
+  position: relative;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+[data-hold]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--danger);
+  opacity: 0.26;
+  transform-origin: left center;
+  transform: scaleX(var(--hold-p, 0));
+  pointer-events: none;
+  transition: transform 0.08s linear;
+}
+
+[data-hold].is-holding {
+  border-color: var(--danger) !important;
+  transform: scale(0.96);
+}
+
+[data-hold].is-holding::after {
+  transition: transform var(--hold-dur, 620ms) linear;
+  transform: scaleX(1);
+}
+
+/* Button-to-Progress morph */
+.btn-progress {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background-color 0.24s ease, border-color 0.24s ease, color 0.24s ease, transform 0.2s var(--ease-spring);
+}
+
+.btn-progress.is-loading {
+  opacity: 0.92;
+  pointer-events: none;
+}
+
+.btn-progress.is-done {
+  background: var(--success) !important;
+  border-color: var(--success) !important;
+  color: #0d0f12 !important;
+}
+
+.btn-progress.is-error {
+  animation: btnShake 0.34s ease;
+  border-color: var(--danger) !important;
+  color: var(--danger) !important;
+}
+
+@keyframes btnShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-5px); }
+  45% { transform: translateX(5px); }
+  70% { transform: translateX(-3px); }
+  88% { transform: translateX(2px); }
+}
+
+.btn-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  animation: spin 0.65s linear infinite;
+  flex: none;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Checkmark Draw SVG */
+.check-svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+  overflow: visible;
+}
+
+.check-svg path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 22;
+  stroke-dashoffset: 0;
+}
+
+.check-btn .check-svg {
+  opacity: 0.45;
+  transform: scale(0.86);
+  transition: opacity 0.16s ease, transform 0.22s var(--ease-spring);
+}
+
+.check-btn.checked .check-svg {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.check-btn.checked.is-draw .check-svg path,
+.check-svg.is-draw path {
+  stroke-dashoffset: 22;
+  animation: checkDraw 0.32s var(--ease-spring) forwards;
+}
+
+.check-btn.checked.is-draw {
+  animation: checkPop 0.32s var(--ease-spring);
+}
+
+@keyframes checkDraw {
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes checkPop {
+  0% { transform: scale(0.76); }
+  55% { transform: scale(1.16); }
+  100% { transform: scale(1); }
+}
+
+.set-row.pr-flash {
+  animation: prFlash 0.75s ease;
+}
+
+@keyframes prFlash {
+  0% { box-shadow: inset 0 0 0 1px var(--accent), 0 0 16px rgba(212, 242, 56, 0.35); background: rgba(212, 242, 56, 0.14); }
+  100% { box-shadow: none; background: transparent; }
+}
+
+/* Search Expand */
+.search-expand {
+  display: flex;
+  align-items: center;
+  position: relative;
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  transition: width 0.34s var(--ease-spring), border-color 0.2s ease, border-radius 0.28s var(--ease-spring), flex-grow 0.34s var(--ease-spring);
+  flex: none;
+}
+
+.search-expand.is-open {
+  width: 100%;
+  flex: 1 1 auto;
+  border-radius: 12px;
+  border-color: var(--accent);
+}
+
+.search-expand-btn {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--muted);
+}
+
+.search-expand.is-open .search-expand-btn {
+  color: var(--accent);
+}
+
+.search-expand input[type="search"] {
+  border: 0;
+  background: transparent;
+  padding: 8px 4px;
+  font-size: 14px;
+  min-width: 0;
+  width: 100%;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
+.search-expand.is-open input[type="search"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.search-expand input[type="search"]::-webkit-search-cancel-button {
+  display: none;
+}
+
+.search-clear-btn {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  font-size: 16px;
+  padding: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+
+.search-expand.is-open.has-value .search-clear-btn {
+  display: inline-flex;
+}
+
+/* Origin-Aware Modal */
+.modal-backdrop {
+  animation: backdropFadeIn 0.2s ease both;
+}
+
+.modal-backdrop.is-closing {
+  animation: backdropFadeOut 0.18s ease both;
+}
+
+.modal-card {
+  transform-origin: var(--ox, 50%) var(--oy, 50%);
+  animation: modalOriginIn 0.3s var(--ease-spring) both;
+}
+
+.modal-backdrop.is-closing .modal-card {
+  animation: modalOriginOut 0.19s var(--ease-exit) both;
+}
+
+@keyframes backdropFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes backdropFadeOut {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes modalOriginIn {
+  from { opacity: 0; transform: scale(0.84) translateY(10px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes modalOriginOut {
+  from { opacity: 1; transform: scale(1) translateY(0); }
+  to { opacity: 0; transform: scale(0.88) translateY(8px); }
+}
+
+/* Smooth Exercise Card Accordion + Drag Lift */
+.ex-list-wrap {
+  position: relative;
+}
+
+.ex-card {
+  transition: transform 0.22s var(--ease-spring), box-shadow 0.22s ease, border-color 0.2s ease, opacity 0.22s ease;
+}
+
+.ex-header-wrap {
+  display: flex;
+  align-items: stretch;
+}
+
+.drag-handle {
+  width: 32px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  opacity: 0.45;
+  font-size: 14px;
+  letter-spacing: -1px;
+  padding: 0;
+  touch-action: none;
+  cursor: grab;
+  transition: opacity 0.15s ease, color 0.15s ease;
+}
+
+.drag-handle:active {
+  cursor: grabbing;
+  opacity: 1;
+  color: var(--accent);
+}
+
+.ex-card.is-dragging {
+  position: relative;
+  z-index: 25;
+  border-color: var(--accent) !important;
+  box-shadow: 0 18px 36px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(212, 242, 56, 0.25);
+  transition: box-shadow 0.18s ease, border-color 0.18s ease !important;
+  opacity: 0.96;
+}
+
+.ex-panel {
+  animation: panelReveal 0.24s var(--ease-spring) both;
+}
+
+@keyframes panelReveal {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Swipe Actions (Set rows & Body Log rows) */
+.swipe-row {
+  position: relative;
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+.swipe-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: stretch;
+  z-index: 0;
+}
+
+.swipe-act-btn {
+  border: 0;
+  border-radius: 0;
+  padding: 0 12px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 52px;
+}
+
+.swipe-act-btn.dup {
+  background: #2563eb;
+}
+
+.swipe-act-btn.del {
+  background: var(--danger);
+}
+
+.swipe-content {
+  position: relative;
+  z-index: 1;
+  background: var(--surface);
+  transition: transform 0.28s var(--ease-spring);
+  touch-action: pan-y;
+}
+
+.swipe-row.is-swiping .swipe-content {
+  transition: none;
+}
+
+.swipe-row.body-swipe {
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+
+.swipe-row.body-swipe .swipe-content {
+  padding: 7px 0;
+}
+
+/* Delete Collapse */
+.is-collapsing {
+  overflow: hidden !important;
+  pointer-events: none !important;
+  transition: max-height 0.24s var(--ease-exit), opacity 0.2s ease, transform 0.22s var(--ease-exit), margin 0.24s var(--ease-exit), padding 0.24s var(--ease-exit) !important;
+  max-height: 0 !important;
+  opacity: 0 !important;
+  transform: scale(0.95) translateX(-12px) !important;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  border-width: 0 !important;
+}
+
+/* Toast with Undo + PR shimmer */
+#toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  animation: toastIn 0.28s var(--ease-spring) both;
+}
+
+#toast.is-out {
+  animation: toastOut 0.2s var(--ease-exit) both;
+}
+
+#toast.is-pr {
+  box-shadow: 0 8px 28px rgba(212, 242, 56, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.3);
+}
+
+#toast .toast-action {
+  background: rgba(0, 0, 0, 0.2);
+  color: inherit;
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+@keyframes toastIn {
+  from { opacity: 0; transform: translate(-50%, -18px) scale(0.9); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
+@keyframes toastOut {
+  from { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  to { opacity: 0; transform: translate(-50%, -12px) scale(0.92); }
+}
+
+/* Rest Timer smooth entry */
+#rest-timer:not([hidden]) {
+  animation: timerSlideUp 0.32s var(--ease-spring) both;
+}
+
+@keyframes timerSlideUp {
+  from { opacity: 0; transform: translateY(20px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* Respect Reduced Motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
