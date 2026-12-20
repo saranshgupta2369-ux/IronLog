@@ -261,8 +261,19 @@ const motion = {
   modalClosing: false,
   lastModal: null,
   skipClickUntil: 0,
-  openSwipe: null
+  openSwipe: null,
+  lastWorkoutPct: null,
+  lastWorkoutDone: null,
+  lastSegPcts: {},
+  lastProteinVal: null,
+  lastProteinPct: null
 };
+
+function musclePillHtml(muscle) {
+  const m = muscle || 'Custom';
+  const slug = m.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  return `<span class="muscle-pill mg-${esc(slug)}">${esc(m)}</span>`;
+}
 
 function haptic(pattern = 10) {
   try {
@@ -1020,7 +1031,7 @@ function renderPRWallList() {
         <div class="card pr-card">
           <button class="pr-card-head" data-action="open-ex-history" data-ex="${esc(p.ex)}">
             <b>${esc(p.ex)}</b>
-            <span class="muted">${esc(muscle || 'Custom')}${kindTag}</span>
+            <span class="muted" style="display:inline-flex;align-items:center;gap:6px">${musclePillHtml(muscle || 'Custom')}${kindTag}</span>
           </button>
           <div class="stat-pill" style="margin-top:8px">
             <div class="label">Best Hold</div>
@@ -1041,7 +1052,7 @@ function renderPRWallList() {
       <div class="card pr-card">
         <button class="pr-card-head" data-action="open-ex-history" data-ex="${esc(p.ex)}">
           <b>${esc(p.ex)}</b>
-          <span class="muted">${esc(muscle || 'Custom')}${kindTag}</span>
+          <span class="muted" style="display:inline-flex;align-items:center;gap:6px">${musclePillHtml(muscle || 'Custom')}${kindTag}</span>
         </button>
         <div class="pr-grid" style="margin-top:8px">
           <div class="stat-pill">
@@ -1170,7 +1181,9 @@ function renderExercisePanel(exName, idxInList, listLen) {
   const supMap = state.supersets?.[date] || {};
   const myGroup = supMap[exName] || '';
 
-  const activeIdx = (ui.activeSetIdx != null && sets[ui.activeSetIdx]) ? ui.activeSetIdx : Math.max(0, sets.length - 1);
+  const firstIncomplete = sets.findIndex((s) => !s.done);
+  const fallbackIdx = firstIncomplete >= 0 ? firstIncomplete : Math.max(0, sets.length - 1);
+  const activeIdx = (ui.activeSetIdx != null && sets[ui.activeSetIdx]) ? ui.activeSetIdx : fallbackIdx;
   const col1Label = kind === 'timed' ? 'Load' : kind === 'bodyweight' ? `+${unitLabel()}` : unitLabel();
   const col2Label = kind === 'timed' ? 'Sec' : 'Reps';
 
@@ -1219,7 +1232,7 @@ function renderExercisePanel(exName, idxInList, listLen) {
                 <button type="button" class="swipe-act-btn dup" data-action="dup-set" data-ex="${esc(exName)}" data-idx="${idx}">Dup</button>
                 <button type="button" class="swipe-act-btn del" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}">Del</button>
               </div>
-              <div class="swipe-content set-grid set-row ${s.done ? 'done' : ''} ${isTarget ? 'target-row' : ''} ${prCls}" data-select-set="${idx}" data-ex="${esc(exName)}">
+              <div class="swipe-content set-grid set-row ${s.done ? 'done' : ''} ${isTarget ? 'target-row' : ''} ${drawCls ? 'is-just-checked' : ''} ${prCls}" data-select-set="${idx}" data-ex="${esc(exName)}">
                 <button class="set-type-btn ${sType}" data-action="cycle-type" data-ex="${esc(exName)}" data-idx="${idx}" title="Tap to cycle set type (1 / W / D / F)">${setBtnText}</button>
                 <span class="num muted prev-cell">${prevSet}</span>
                 <input type="number" inputmode="decimal" step="0.5" data-set-field="w" data-ex="${esc(exName)}" data-idx="${idx}" value="${toDisplayWeight(s.w)}">
@@ -1269,28 +1282,85 @@ function viewWorkout() {
   const elapsed = getSessionElapsedSec(date);
   const supMap = state.supersets?.[date] || {};
 
+  const splitTitle = (() => {
+    if (ui.splitDay) {
+      const [si, di] = ui.splitDay.split(':').map(Number);
+      const d = state.sp[si]?.days?.[di];
+      if (d?.n) return d.n;
+    }
+    return list.length ? 'Free Session' : 'Ready to Train';
+  })();
+
+  let totalSets = 0;
+  let doneSets = 0;
+  const exProgress = list.map((exName) => {
+    const log = state.logs.find((l) => l.d === date && l.ex === exName);
+    const c = log ? log.sets.length : 0;
+    const d = log ? log.sets.filter((s) => s.done).length : 0;
+    totalSets += c;
+    doneSets += d;
+    return { exName, pct: c > 0 ? Math.round((d / c) * 100) : 0 };
+  });
+  const workoutPct = totalSets > 0 ? Math.round((doneSets / totalSets) * 100) : 0;
+  const ringR = 26;
+  const ringCirc = 2 * Math.PI * ringR;
+  const startPct = (motion.lastWorkoutPct != null && motion.lastWorkoutPct !== workoutPct) ? motion.lastWorkoutPct : workoutPct;
+  const startOffset = ringCirc * (1 - startPct / 100);
+  const targetOffset = ringCirc * (1 - workoutPct / 100);
+  const heroBumped = motion.lastWorkoutDone != null && doneSets > motion.lastWorkoutDone;
+  const prettyDate = new Date(date + 'T00:00').toLocaleDateString('en', { weekday: 'short', month: 'short', day: 'numeric' });
+  const hasLogsToday = state.logs.some((l) => l.d === date && l.sets.length);
+
   return `
     ${daysSinceBackup > 14 ? '<div class="banner-warn">No backup in 2+ weeks. Export one from Settings.</div>' : ''}
-    <div class="row" style="margin-bottom:8px">
-      <div>
-        <div class="muted">${isToday ? 'Today' : 'Editing Past Day'}</div>
-        <h2 style="margin:2px 0 0">${new Date(date + 'T00:00').toDateString()}</h2>
-      </div>
-      <input class="fixed" style="width:auto" type="date" data-change="active-date" value="${date}" max="${today()}">
-    </div>
-
-    <div class="session-bar">
-      <div class="row">
-        <div>
-          <span class="muted" style="font-size:12px">${isRunning ? 'Workout Active' : elapsed > 0 ? 'Logged Duration' : 'Ready to Train'}</span>
-          <div id="session-elapsed" class="num" style="font-weight:700;font-size:16px">${formatDur(elapsed)}</div>
+    <div class="workout-hero">
+      <div class="hero-top">
+        <div class="hero-title-wrap">
+          <div class="hero-kicker">
+            ${isRunning ? '<span class="hero-live-dot" aria-hidden="true"></span>' : ''}
+            <span>${isToday ? (isRunning ? 'Today · Active Session' : elapsed > 0 ? 'Today · Logged' : 'Today · Split') : 'Editing Past Day'}</span>
+          </div>
+          <div class="hero-split-title">${esc(splitTitle)}</div>
+          <div class="hero-date-row">
+            <span class="hero-date-text">${esc(prettyDate)}</span>
+            <input class="hero-date-input" type="date" data-change="active-date" value="${date}" max="${today()}" aria-label="Active workout date">
+          </div>
         </div>
-        ${isRunning
-          ? `<button class="danger sm fixed" data-action="reset-workout" data-hold="reset-workout" data-hold-label="Hold to reset">Reset</button>
-             <button class="primary sm fixed" data-action="finish-workout">Finish Workout</button>`
-          : `${elapsed > 0 ? `<button class="danger sm fixed" data-action="reset-workout" data-hold="reset-workout" data-hold-label="Hold to reset">Reset</button>` : ''}
-             <button class="ghost sm fixed" data-action="start-workout">${elapsed > 0 ? 'Resume' : 'Start Timer'}</button>
-             ${state.logs.some((l) => l.d === date && l.sets.length) ? `<button class="ghost sm fixed" data-action="open-summary">Summary</button>` : ''}`
+        <div class="hero-ring-wrap" aria-label="Workout completion ${workoutPct} percent">
+          <svg class="hero-ring-svg" viewBox="0 0 66 66">
+            <circle class="hero-ring-track" cx="33" cy="33" r="${ringR}"/>
+            <circle class="hero-ring-fill" id="hero-ring-fill" cx="33" cy="33" r="${ringR}" stroke-dasharray="${ringCirc.toFixed(2)}" style="stroke-dashoffset:${startOffset.toFixed(2)}px" data-target-offset="${targetOffset.toFixed(2)}"/>
+          </svg>
+          <div class="hero-ring-center">
+            <span class="hero-pct ${heroBumped ? 'is-bumped' : ''}">${workoutPct}%</span>
+            <span class="hero-pct-sub">Done</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-controls">
+        <div class="hero-timer-block">
+          <span id="session-elapsed" class="hero-timer">${formatDur(elapsed)}</span>
+          <span class="hero-sets-meta">${doneSets}/${totalSets} sets</span>
+        </div>
+        <div class="hero-btn-group">
+          ${isRunning
+            ? `<button class="danger sm fixed" data-action="reset-workout" data-hold="reset-workout" data-hold-label="Hold to reset">Reset</button>
+               <button class="primary sm fixed" data-action="finish-workout">Finish</button>`
+            : `${elapsed > 0 ? `<button class="danger sm fixed" data-action="reset-workout" data-hold="reset-workout" data-hold-label="Hold to reset">Reset</button>` : ''}
+               <button class="${elapsed > 0 ? 'ghost' : 'primary'} sm fixed" data-action="start-workout">${elapsed > 0 ? 'Resume' : 'Start'}</button>
+               ${hasLogsToday ? `<button class="ghost sm fixed" data-action="open-summary">Summary</button>` : ''}`
+          }
+        </div>
+      </div>
+
+      <div class="hero-segments" aria-hidden="true">
+        ${exProgress.length
+          ? exProgress.map(({ exName, pct }) => {
+              const prevSeg = motion.lastSegPcts?.[exName] != null ? motion.lastSegPcts[exName] : pct;
+              return `<div class="hero-seg"><div class="hero-seg-fill" style="width:${prevSeg}%" data-target-width="${pct}%"></div></div>`;
+            }).join('')
+          : `<div class="hero-seg"><div class="hero-seg-fill" style="width:${startPct}%" data-target-width="${workoutPct}%"></div></div>`
         }
       </div>
     </div>
@@ -1323,6 +1393,7 @@ function viewWorkout() {
         const log = state.logs.find((l) => l.d === date && l.ex === exName);
         const count = log ? log.sets.length : 0;
         const doneCount = log ? log.sets.filter((s) => s.done).length : 0;
+        const isAllDone = count > 0 && doneCount === count;
         const isOpen = ui.openEx === exName;
         const ssGroup = supMap[exName];
         const kind = getExKind(exName);
@@ -1341,9 +1412,9 @@ function viewWorkout() {
                     ${esc(exName)}
                     ${swappedFrom ? `<span class="swapped-chip" title="Swapped for ${esc(swappedFrom)}">Swapped</span>` : ''}
                   </span>
-                  <span class="ex-meta">${esc(getMuscle(exName) || 'Custom')}${kindTag}${swappedFrom ? ` · for ${esc(swappedFrom)}` : ''}</span>
+                  <span class="ex-meta">${musclePillHtml(getMuscle(exName) || 'Custom')}${kindTag ? `<span>${kindTag.trim()}</span>` : ''}${swappedFrom ? `<span>· for ${esc(swappedFrom)}</span>` : ''}</span>
                 </div>
-                <span class="ex-badge ${count ? 'has-sets' : ''}">${count ? `${doneCount}/${count} sets` : 'Log'}</span>
+                <span class="ex-badge ${count ? 'has-sets' : ''} ${isAllDone ? 'all-done' : ''}">${count ? `${isAllDone ? '✓ ' : ''}${doneCount}/${count}` : 'Log'}</span>
               </button>
               <div class="ex-head-actions">
                 <button type="button" class="ex-chip-btn ${persistentNote ? 'has-note' : ''}" data-action="toggle-ex-note" data-ex="${esc(exName)}" aria-label="Exercise cues" title="Exercise cues / notes">
@@ -1396,6 +1467,27 @@ function viewHistory() {
   const daysInMonth = new Date(yr, mo, 0).getDate();
   const monthName = firstDay.toLocaleString('en', { month: 'long', year: 'numeric' });
 
+  const todayStr = today();
+  const curWkStart = weekStart(todayStr);
+  const weekLabels = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+  const weekDots = weekLabels.map((lbl, idx) => {
+    const ds = shiftDays(curWkStart, idx);
+    const hasLog = uniqueDates.includes(ds);
+    const tag = dayTags[ds] || '';
+    const dotCls = hasLog ? 'is-log' : tag === 'rest' ? 'is-rest' : tag === 'deload' ? 'is-deload' : '';
+    const isTod = ds === todayStr;
+    return `
+      <div class="week-dot-col">
+        <span class="week-dot ${dotCls} ${isTod ? 'is-today' : ''}" title="${ds}"></span>
+        <span class="week-dot-lbl">${lbl}</span>
+      </div>
+    `;
+  }).join('');
+  const weekLoggedCount = weekLabels.reduce((acc, _, idx) => {
+    const ds = shiftDays(curWkStart, idx);
+    return acc + (uniqueDates.includes(ds) ? 1 : 0);
+  }, 0);
+
   const cells = [];
   for (let i = 0; i < startOffset; i++) cells.push('<span></span>');
   for (let d = 1; d <= daysInMonth; d++) {
@@ -1403,7 +1495,8 @@ function viewHistory() {
     const hasLog = uniqueDates.includes(ds);
     const tag = dayTags[ds] || '';
     const isSel = ui.selectedHistoryDate === ds;
-    cells.push(`<button class="cal-day ${hasLog ? 'has-log' : ''} ${tag ? `tag-${tag}` : ''} ${isSel ? 'selected' : ''}" data-action="sel-cal-day" data-date="${ds}">${d}</button>`);
+    const isTod = ds === todayStr;
+    cells.push(`<button class="cal-day ${hasLog ? 'has-log' : ''} ${tag ? `tag-${tag}` : ''} ${isTod ? 'is-today' : ''} ${isSel ? 'selected' : ''}" data-action="sel-cal-day" data-date="${ds}">${d}</button>`);
   }
 
   const dayLogs = state.logs.filter((l) => l.d === ui.selectedHistoryDate && l.sets && l.sets.length);
@@ -1412,19 +1505,32 @@ function viewHistory() {
 
   return `
     <h2>History & Consistency</h2>
-    <div class="stat-grid">
-      <div class="stat-pill"><div class="label">Workouts</div><div class="val num">${totalWorkouts}</div></div>
-      <div class="stat-pill"><div class="label">Week Streak</div><div class="val num">${streak}w</div></div>
-      <div class="stat-pill"><div class="label">This Month</div><div class="val num">${monthWorkouts}</div></div>
+    <div class="bento-stats">
+      <div class="bento-card bento-streak">
+        <div>
+          <div class="bento-label">Week Streak</div>
+          <div class="bento-val num">${streak}w</div>
+          <div class="bento-sub num">${weekLoggedCount} session${weekLoggedCount === 1 ? '' : 's'} this week</div>
+        </div>
+        <div class="week-dots" aria-label="Current week activity">${weekDots}</div>
+      </div>
+      <div class="bento-card bento-compact">
+        <div class="bento-label">Workouts</div>
+        <div class="bento-val num">${totalWorkouts}</div>
+      </div>
+      <div class="bento-card bento-compact">
+        <div class="bento-label">This Month</div>
+        <div class="bento-val num">${monthWorkouts}</div>
+      </div>
     </div>
 
     <div class="card">
-      <div class="row" style="margin-bottom:10px">
+      <div class="row" style="margin-bottom:12px">
         <button class="ghost sm fixed" data-action="cal-prev">←</button>
-        <div style="text-align:center;font-weight:700">${monthName}</div>
+        <div style="text-align:center;font-weight:800;letter-spacing:-0.015em">${monthName}</div>
         <button class="ghost sm fixed" data-action="cal-next">→</button>
       </div>
-      <div class="cal-grid muted" style="font-size:11px;margin-bottom:4px">
+      <div class="cal-grid cal-weekdays">
         <span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span>
       </div>
       <div class="cal-grid">${cells.join('')}</div>
@@ -1466,9 +1572,11 @@ function renderExLibraryRows() {
   if (!items.length) return '<p class="muted">No exercises match your filter.</p>';
   return items.map((e) => `
     <div class="row ex-lib-row" style="padding:7px 0;border-bottom:1px solid var(--border)">
-      <div>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
         <b>${esc(e.n)}</b>
-        <span class="muted">(${esc(e.m)}${e.kind && e.kind !== 'weighted' ? ` · ${e.kind}` : ''}${e.restSec ? ` · ${e.restSec}s` : ''})</span>
+        ${musclePillHtml(e.m)}
+        ${e.kind && e.kind !== 'weighted' ? `<span class="muted" style="font-size:11px">${e.kind}</span>` : ''}
+        ${e.restSec ? `<span class="muted num" style="font-size:11px">${e.restSec}s</span>` : ''}
       </div>
       <button class="ghost sm fixed" data-action="edit-ex" data-idx="${e.idx}">Edit</button>
       <button class="danger sm fixed" data-action="del-ex" data-hold="del-ex" data-hold-label="Hold to delete" data-idx="${e.idx}" title="Hold to delete">×</button>
@@ -2240,10 +2348,10 @@ function viewModal() {
               <button class="ghost sm fixed" data-action="close-modal">×</button>
             </div>
           </div>
-          <div class="card" style="margin-bottom:12px">
-            <div class="row" style="margin-bottom:8px">
-              <div class="num" style="font-size:20px;font-weight:800">${pToday}g <span class="muted" style="font-size:14px;font-weight:500">/ <button class="inline-link num" data-action="edit-protein-target">${pTarget}g</button></span></div>
-              <span class="num muted fixed">${pPct}%</span>
+          <div class="card" style="margin-bottom:12px;background:var(--surface-elevated)">
+            <div class="row" style="margin-bottom:10px;align-items:baseline">
+              <div class="num" style="font-size:32px;font-weight:800;letter-spacing:-0.03em;line-height:1">${pToday}g <span class="muted" style="font-size:15px;font-weight:600;letter-spacing:0">/ <button class="inline-link num" data-action="edit-protein-target">${pTarget}g</button></span></div>
+              <span class="num muted fixed" style="font-weight:700">${pPct}%</span>
             </div>
             <div class="mv-track"><div class="mv-fill ${pToday >= pTarget ? 'in-zone' : ''}" style="width:${pPct}%"></div></div>
           </div>
@@ -2363,11 +2471,64 @@ function render(resetScroll = false, animateTab = false) {
   const pDate = today();
   const pToday = state.protein?.logs?.[pDate] || 0;
   const pDone = pToday >= pTarget;
-  $('#protein-bubble').innerHTML = `
-    <button class="protein-fab ${pDone ? 'done' : ''}" data-action="open-protein" title="Daily Protein Counter">
-      <span class="num">${pToday}/${pTarget}g</span>
-    </button>
-  `;
+  const pRatio = Math.min(1, pTarget > 0 ? pToday / pTarget : 0);
+  const pPctStr = `${Math.round(pRatio * 100)}%`;
+  const bubbleEl = $('#protein-bubble');
+  let fabEl = bubbleEl.querySelector('.protein-fab');
+  if (!fabEl) {
+    bubbleEl.innerHTML = `
+      <button class="protein-fab ${pDone ? 'done' : ''}" data-action="open-protein" title="Daily Protein Counter" style="--p-pct:${pPctStr};--p-ratio:${pRatio.toFixed(3)}">
+        <span class="protein-fab-fill" aria-hidden="true"></span>
+        <span class="protein-fab-label"><span class="protein-fab-dot" aria-hidden="true"></span><span class="num protein-fab-text">${pToday}/${pTarget}g</span></span>
+      </button>
+    `;
+    fabEl = bubbleEl.querySelector('.protein-fab');
+  } else {
+    fabEl.classList.toggle('done', pDone);
+    fabEl.style.setProperty('--p-pct', pPctStr);
+    fabEl.style.setProperty('--p-ratio', pRatio.toFixed(3));
+    const textEl = fabEl.querySelector('.protein-fab-text');
+    if (textEl) textEl.textContent = `${pToday}/${pTarget}g`;
+    if (motion.lastProteinVal != null && pToday > motion.lastProteinVal) {
+      fabEl.classList.remove('is-bumped');
+      void fabEl.offsetWidth;
+      fabEl.classList.add('is-bumped');
+    }
+  }
+  motion.lastProteinVal = pToday;
+  motion.lastProteinPct = pRatio * 100;
+
+  // Smoothly animate hero completion ring & segmented bar when percentage changes
+  const ringFill = document.getElementById('hero-ring-fill');
+  const segFills = [...document.querySelectorAll('.hero-seg-fill[data-target-width]')];
+  if (ringFill || segFills.length) {
+    requestAnimationFrame(() => {
+      if (ringFill && ringFill.dataset.targetOffset != null) {
+        ringFill.style.strokeDashoffset = `${ringFill.dataset.targetOffset}px`;
+      }
+      segFills.forEach((el) => {
+        if (el.dataset.targetWidth != null && el.style.width !== el.dataset.targetWidth) {
+          el.style.width = el.dataset.targetWidth;
+        }
+      });
+    });
+  }
+  const activeList = getOrderedWorkoutList(ui.activeDate);
+  let totalSetsNow = 0;
+  let doneSetsNow = 0;
+  const nextSegPcts = {};
+  activeList.forEach((exName) => {
+    const l = state.logs.find((x) => x.d === ui.activeDate && x.ex === exName);
+    const c = l ? l.sets.length : 0;
+    const d = l ? l.sets.filter((s) => s.done).length : 0;
+    totalSetsNow += c;
+    doneSetsNow += d;
+    nextSegPcts[exName] = c > 0 ? Math.round((d / c) * 100) : 0;
+  });
+  motion.lastWorkoutPct = totalSetsNow > 0 ? Math.round((doneSetsNow / totalSetsNow) * 100) : 0;
+  motion.lastWorkoutDone = doneSetsNow;
+  motion.lastSegPcts = nextSegPcts;
+
   const dockItems = NAV_ITEMS.slice(0, 4);
   const [settingsKey, settingsLabel, settingsIcon] = NAV_ITEMS[4];
   $('#nav').innerHTML = `
@@ -2407,7 +2568,7 @@ async function syncStatusBar() {
   try {
     const isLight = state.theme === 'light';
     await StatusBar.setStyle({ style: isLight ? 'LIGHT' : 'DARK' });
-    await StatusBar.setBackgroundColor({ color: isLight ? '#f4f5f7' : '#0d0f12' });
+    await StatusBar.setBackgroundColor({ color: isLight ? '#f3f5f8' : '#060708' });
     lastStatusBarTheme = state.theme;
   } catch {
     // Ignore on unsupported platforms
@@ -2485,8 +2646,11 @@ document.addEventListener('visibilitychange', () => {
     const pToday = state?.protein?.logs?.[today()] || 0;
     const fab = document.querySelector('.protein-fab');
     if (fab) {
+      const pRatio = Math.min(1, pTarget > 0 ? pToday / pTarget : 0);
       fab.classList.toggle('done', pToday >= pTarget);
-      const span = fab.querySelector('span');
+      fab.style.setProperty('--p-pct', `${Math.round(pRatio * 100)}%`);
+      fab.style.setProperty('--p-ratio', pRatio.toFixed(3));
+      const span = fab.querySelector('.protein-fab-text') || fab.querySelector('span');
       if (span) span.textContent = `${pToday}/${pTarget}g`;
     }
   }
