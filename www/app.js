@@ -194,8 +194,140 @@ const ui = {
   editExIdx: null,
   calMonth: today().slice(0, 7),
   selectedHistoryDate: today(),
-  navBadges: {} // e.g. { settings: true } for dot or { progress: 2 } for count pill
+  navBadges: {}, // e.g. { settings: true } for dot or { progress: 2 } for count pill
+  accentEditMode: null // null follows current theme; 'dark' | 'light' when user explicitly picks
 };
+
+// --- Accent Color Theme Engine ---
+const ACCENT_STORAGE_KEY = 'ironlog_accents_v1';
+const DEFAULT_ACCENTS = { dark: '#d8ff3e', light: '#1a4fe0', sync: false };
+const ACCENT_PRESETS = [
+  { name: 'Electric Lime', hex: '#d8ff3e' },
+  { name: 'Cobalt Blue', hex: '#1a4fe0' },
+  { name: 'Neon Cyan', hex: '#00e5ff' },
+  { name: 'Sunset Orange', hex: '#ff6b2b' },
+  { name: 'Hot Coral', hex: '#ff4d6d' },
+  { name: 'Royal Violet', hex: '#8b5cf6' },
+  { name: 'Emerald', hex: '#10b981' },
+  { name: 'Pure Silver', hex: '#e5e7eb' }
+];
+
+function normalizeHex(val) {
+  if (typeof val !== 'string') return null;
+  let h = val.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(h)) {
+    h = h.split('').map((c) => c + c).join('');
+  }
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return null;
+  return `#${h.toLowerCase()}`;
+}
+
+function hexToRgb(hex) {
+  const n = normalizeHex(hex) || DEFAULT_ACCENTS.dark;
+  const int = parseInt(n.slice(1), 16);
+  return { r: (int >> 16) & 255, g: (int >> 8) & 255, b: int & 255 };
+}
+
+function getRelativeLuminance(hex) {
+  const { r, g, b } = hexToRgb(hex);
+  const ch = (v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+}
+
+function getContrastColor(hex) {
+  const lum = getRelativeLuminance(hex);
+  const darkLum = getRelativeLuminance('#0a0b0d');
+  const contrastWhite = (1.0 + 0.05) / (lum + 0.05);
+  const contrastDark = (lum + 0.05) / (darkLum + 0.05);
+  return contrastDark >= contrastWhite ? '#0a0b0d' : '#ffffff';
+}
+
+function loadAccentPrefs() {
+  try {
+    const raw = localStorage.getItem(ACCENT_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_ACCENTS };
+    const parsed = JSON.parse(raw);
+    return {
+      dark: normalizeHex(parsed?.dark) || DEFAULT_ACCENTS.dark,
+      light: normalizeHex(parsed?.light) || DEFAULT_ACCENTS.light,
+      sync: Boolean(parsed?.sync)
+    };
+  } catch {
+    return { ...DEFAULT_ACCENTS };
+  }
+}
+
+let accentPrefs = loadAccentPrefs();
+
+function saveAccentPrefs() {
+  try {
+    localStorage.setItem(ACCENT_STORAGE_KEY, JSON.stringify(accentPrefs));
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
+function getActiveAccentHex(theme = state?.theme || 'dark') {
+  return theme === 'light' ? accentPrefs.light : accentPrefs.dark;
+}
+
+function applyAccentTheme(theme = state?.theme || (document.documentElement.classList.contains('light') ? 'light' : 'dark')) {
+  const isLight = theme === 'light';
+  const hex = getActiveAccentHex(theme);
+  const { r, g, b } = hexToRgb(hex);
+  const contrast = getContrastColor(hex);
+  const root = document.documentElement;
+  root.style.setProperty('--accent', hex);
+  root.style.setProperty('--accent-rgb', `${r}, ${g}, ${b}`);
+  root.style.setProperty('--accent-contrast', contrast);
+  root.style.setProperty('--on-accent', contrast);
+  root.style.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, ${isLight ? 0.12 : 0.14})`);
+}
+
+function setAccentForMode(mode, hex) {
+  const norm = normalizeHex(hex);
+  if (!norm) return false;
+  if (accentPrefs.sync) {
+    accentPrefs.dark = norm;
+    accentPrefs.light = norm;
+  } else {
+    accentPrefs[mode] = norm;
+  }
+  saveAccentPrefs();
+  applyAccentTheme();
+  return true;
+}
+
+function syncAccentPickerDOM(source) {
+  const mode = ui.accentEditMode || (state?.theme === 'light' ? 'light' : 'dark');
+  const currentHex = accentPrefs[mode];
+  const colorInp = $('#accent-color-picker');
+  const hexInp = $('#accent-hex-input');
+  const hexLbl = $('#accent-active-label');
+  if (colorInp && source !== 'color') colorInp.value = currentHex;
+  if (hexInp && source !== 'hex') hexInp.value = currentHex.toUpperCase();
+  if (hexLbl) hexLbl.textContent = currentHex.toUpperCase();
+  document.querySelectorAll('.accent-swatch').forEach((btn) => {
+    btn.classList.toggle('is-selected', btn.dataset.hex === currentHex);
+  });
+  document.querySelectorAll('.accent-mode-dot').forEach((dot) => {
+    const m = dot.dataset.mode;
+    if (m) dot.style.background = accentPrefs[m];
+  });
+}
+
+function refreshProgressChartsIfMounted() {
+  const panel = getTabPanel('progress');
+  if (panel && ui.progressSub === 'charts') {
+    const top = panel.scrollTop;
+    panel.innerHTML = viewProgress();
+    panel.scrollTop = top;
+    syncGlideIndicators();
+  }
+}
 
 const timer = {
   total: 90,
@@ -385,6 +517,7 @@ function toggleThemeWithWipe(triggerEl) {
   const applySync = () => {
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.classList.toggle('light', state.theme === 'light');
+    applyAccentTheme(state.theme);
     syncStatusBar();
     render();
     DB.set(state).then(() => scheduleAutoBackup());
@@ -906,7 +1039,8 @@ function triggerPRConfetti(anchorEl) {
   const cy = rect.top + rect.height / 2;
   const layer = document.createElement('div');
   layer.className = 'pr-confetti-layer';
-  const colors = ['#d4f238', '#34d399', '#ffffff', '#facc15', '#38bdf8'];
+  const accentHex = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || getActiveAccentHex();
+  const colors = [accentHex, '#34d399', '#ffffff', '#facc15', '#38bdf8'];
   for (let i = 0; i < 14; i++) {
     const angle = (Math.PI * 2 * i) / 14 + (Math.random() - 0.5) * 0.35;
     const dist = 42 + Math.random() * 58;
@@ -1552,7 +1686,7 @@ function viewHistory() {
       ${dayLogs.length
         ? dayLogs.map((l) => {
           const kind = getExKind(l.ex);
-          return `<div style="padding:6px 0;border-top:1px solid var(--border)"><b>${esc(l.ex)}</b><div class="muted num">${l.sets.map((s) => `${formatSetShort(s, kind)}${s.rpe ? ` @${s.rpe}` : ''}`).join(' · ')}</div>${l.note ? `<div class="muted" style="font-size:12px">${esc(l.note)}</div>` : ''}</div>`;
+          return `<div class="history-ex-row"><b class="history-ex-name">${esc(l.ex)}</b><div class="muted num">${l.sets.map((s) => `${formatSetShort(s, kind)}${s.rpe ? ` @${s.rpe}` : ''}`).join(' · ')}</div>${l.note ? `<div class="history-ex-note">${esc(l.note)}</div>` : ''}</div>`;
         }).join('')
         : '<p class="muted">No workouts logged on this date.</p>'}
     </div>
@@ -1571,15 +1705,15 @@ function renderExLibraryRows() {
   const items = getFilteredLibraryList();
   if (!items.length) return '<p class="muted">No exercises match your filter.</p>';
   return items.map((e) => `
-    <div class="row ex-lib-row" style="padding:7px 0;border-bottom:1px solid var(--border)">
+    <div class="row ex-lib-row">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
-        <b>${esc(e.n)}</b>
+        <b class="ex-lib-name">${esc(e.n)}</b>
         ${musclePillHtml(e.m)}
         ${e.kind && e.kind !== 'weighted' ? `<span class="muted" style="font-size:11px">${e.kind}</span>` : ''}
         ${e.restSec ? `<span class="muted num" style="font-size:11px">${e.restSec}s</span>` : ''}
       </div>
       <button class="ghost sm fixed" data-action="edit-ex" data-idx="${e.idx}">Edit</button>
-      <button class="danger sm fixed" data-action="del-ex" data-hold="del-ex" data-hold-label="Hold to delete" data-idx="${e.idx}" title="Hold to delete">×</button>
+      <button class="muted-del-btn fixed" data-action="del-ex" data-hold="del-ex" data-hold-label="Hold to delete" data-idx="${e.idx}" aria-label="Hold to delete ${esc(e.n)}" title="Hold to delete"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     </div>
   `).join('');
 }
@@ -1593,12 +1727,12 @@ function viewSplits() {
     <div style="margin-top:10px">
       ${state.sp.map((s, i) => `
         <div class="card split-card">
-          <div class="row" style="margin-bottom:6px">
+          <div class="row" style="margin-bottom:8px">
             <b>${esc(s.n)}</b>
             <button class="ghost sm fixed" data-action="edit-split" data-idx="${i}">Edit</button>
-            <button class="danger sm fixed" data-action="del-split" data-hold="del-split" data-hold-label="Hold to delete" data-idx="${i}">Delete</button>
+            <button class="muted-del-btn fixed" data-action="del-split" data-hold="del-split" data-hold-label="Hold to delete" data-idx="${i}" aria-label="Hold to delete ${esc(s.n)}" title="Hold to delete"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg></button>
           </div>
-          ${s.days.map((d) => `<p class="muted" style="margin-top:3px"><b>${esc(d.n)}:</b> ${esc(d.e.join(', '))}</p>`).join('')}
+          ${s.days.map((d) => `<p class="split-day-line"><span class="split-day-prefix">${esc(d.n)}:</span><span class="split-day-exercises">${esc(d.e.join(', '))}</span></p>`).join('')}
         </div>
       `).join('')}
     </div>
@@ -1685,7 +1819,11 @@ const CHART_MUSCLE_GROUPS = [
   { name: 'Triceps', muscles: ['Triceps'] },
   { name: 'Core', muscles: ['Abs'] }
 ];
-const CHART_COLORS = ['#84cc16', '#38bdf8', '#f97316', '#a855f7', '#ec4899', '#14b8a6', '#eab308', '#fb7185'];
+const CHART_COLORS_BASE = ['#38bdf8', '#f97316', '#a855f7', '#ec4899', '#14b8a6', '#eab308', '#fb7185'];
+const getChartColors = () => {
+  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || getActiveAccentHex();
+  return [accent, ...CHART_COLORS_BASE];
+};
 
 function buildMuscleGroupData(group, mode) {
   const byEx = {};
@@ -1746,7 +1884,8 @@ function buildMuscleGroupData(group, mode) {
       return { ...p, val };
     });
 
-    return { ex: exName, color: CHART_COLORS[idx % CHART_COLORS.length], pts };
+    const chartColors = getChartColors();
+    return { ex: exName, color: chartColors[idx % chartColors.length], pts };
   });
 
   return { name: group.name, series };
@@ -2031,72 +2170,113 @@ function viewProgress() {
 function viewSettings() {
   const isNative = Boolean(getCapPlugin('Filesystem'));
   return `
-    <h2>Settings</h2>
-    <div class="card">
-      <div class="row">
-        <div><b>Weight Unit</b><div class="muted">Used for logging & charts</div></div>
-        <div class="row fixed" style="width:auto;gap:6px">
-          <button class="sm ${state.unit === 'kg' ? 'active' : 'ghost'}" data-action="set-unit" data-unit="kg">kg</button>
-          <button class="sm ${state.unit === 'lbs' ? 'active' : 'ghost'}" data-action="set-unit" data-unit="lbs">lbs</button>
+    <div class="settings-view">
+      <h2>Settings</h2>
+      <div class="card">
+        <div class="row">
+          <div><b>Weight Unit</b><div class="muted">Used for logging & charts</div></div>
+          <div class="row fixed" style="width:auto;gap:6px">
+            <button class="sm ${state.unit === 'kg' ? 'active' : 'ghost'}" data-action="set-unit" data-unit="kg">kg</button>
+            <button class="sm ${state.unit === 'lbs' ? 'active' : 'ghost'}" data-action="set-unit" data-unit="lbs">lbs</button>
+          </div>
         </div>
       </div>
-    </div>
 
-    <div class="card">
-      <div class="row">
-        <div><b>Default Rest Timer</b><div class="muted">Auto-starts when checking a set</div></div>
-        <select class="fixed" style="width:110px" data-change="rest-seconds">
-          ${[45, 60, 90, 120, 150, 180, 240].map((s) => `<option value="${s}" ${state.restSeconds === s ? 'selected' : ''}>${s}s</option>`).join('')}
-        </select>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="row">
-        <div><b>Keep Screen Awake</b><div class="muted">Prevent sleep while logging</div></div>
-        <button class="sm fixed ${state.keepAwake ? 'active' : 'ghost'}" data-action="toggle-wake">${state.keepAwake ? 'ON' : 'OFF'}</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <button class="ghost" data-action="toggle-theme" style="width:100%">
-        Switch to ${state.theme === 'dark' ? 'Light' : 'Dark'} Mode
-      </button>
-    </div>
-
-    <div class="card">
-      <div class="row" style="margin-bottom:8px">
-        <div>
-          <b>Backups</b>
-          <div class="muted">Last backup: ${state.lastBackup ? new Date(state.lastBackup).toDateString() : 'Never'}</div>
+      <div class="card">
+        <div class="row">
+          <div><b>Default Rest Timer</b><div class="muted">Auto-starts when checking a set</div></div>
+          <select class="fixed" style="width:110px" data-change="rest-seconds">
+            ${[45, 60, 90, 120, 150, 180, 240].map((s) => `<option value="${s}" ${state.restSeconds === s ? 'selected' : ''}>${s}s</option>`).join('')}
+          </select>
         </div>
-        ${isNative ? `<button class="sm fixed ${state.autoBackup ? 'active' : 'ghost'}" data-action="toggle-autobackup">Auto: ${state.autoBackup ? 'ON' : 'OFF'}</button>` : ''}
       </div>
-      <div class="row" style="margin-top:10px;flex-wrap:wrap">
-        <button class="primary" data-action="export-json">Export JSON</button>
-        <button class="ghost" data-action="export-csv">Export CSV</button>
-        <button class="ghost" data-action="import-json">Import JSON</button>
-        <button class="ghost" data-action="import-csv">Import Strong/Hevy CSV</button>
-      </div>
-      ${isNative ? `
-        <div class="row" style="margin-top:8px">
-          <button class="ghost sm" data-action="run-autobackup">Save Auto-Backup Now</button>
-          <button class="ghost sm" data-action="restore-autobackup">Restore Auto-Backup</button>
-        </div>
-      ` : ''}
-      <input id="file-import" type="file" accept=".json" hidden>
-      <input id="file-csv-import" type="file" accept=".csv,text/csv" hidden>
-    </div>
 
-    <div class="card">
-      <div style="margin-bottom:8px">
-        <b>Optional Cloud Sync</b>
-        <div class="muted">Sync JSON backup to a Firebase RTDB URL (e.g. <code>https://.../ironlog.json</code>)</div>
+      <div class="card">
+        <div class="row">
+          <div><b>Keep Screen Awake</b><div class="muted">Prevent sleep while logging</div></div>
+          <button class="sm fixed ${state.keepAwake ? 'active' : 'ghost'}" data-action="toggle-wake">${state.keepAwake ? 'ON' : 'OFF'}</button>
+        </div>
       </div>
-      <input id="cloud-url" type="url" placeholder="https://your-project.firebaseio.com/ironlog.json" value="${esc(state.cloudSync?.url || '')}" style="margin-bottom:8px">
-      <div class="row">
-        <button class="primary sm" data-action="cloud-push">Push to Cloud</button>
-        <button class="ghost sm" data-action="cloud-pull">Pull from Cloud</button>
+
+      <div class="card">
+        <button class="tonal" data-action="toggle-theme" style="width:100%">
+          Switch to ${state.theme === 'dark' ? 'Light' : 'Dark'} Mode
+        </button>
+      </div>
+
+      ${(() => {
+        const editMode = ui.accentEditMode || (state.theme === 'light' ? 'light' : 'dark');
+        const currentHex = accentPrefs[editMode];
+        const isDefault = accentPrefs.dark === DEFAULT_ACCENTS.dark && accentPrefs.light === DEFAULT_ACCENTS.light && !accentPrefs.sync;
+        return `
+          <div class="card accent-card">
+            <div class="accent-card-head">
+              <div>
+                <b>Accent Color</b>
+                <div class="muted num">${accentPrefs.sync ? 'Synced for Dark & Light' : editMode === 'dark' ? 'Dark Mode accent' : 'Light Mode accent'} · <span id="accent-active-label">${currentHex.toUpperCase()}</span></div>
+              </div>
+              <button class="ghost xs fixed" data-action="accent-reset" ${isDefault ? 'disabled' : ''}>Reset</button>
+            </div>
+            <div class="accent-mode-bar">
+              <div class="accent-seg-group" role="tablist" aria-label="Theme mode for accent color">
+                <button type="button" class="accent-seg-btn ${editMode === 'dark' ? 'active' : ''}" data-action="accent-edit-mode" data-mode="dark">
+                  <span class="accent-mode-dot" data-mode="dark" style="background:${accentPrefs.dark}"></span>Dark
+                </button>
+                <button type="button" class="accent-seg-btn ${editMode === 'light' ? 'active' : ''}" data-action="accent-edit-mode" data-mode="light">
+                  <span class="accent-mode-dot" data-mode="light" style="background:${accentPrefs.light}"></span>Light
+                </button>
+              </div>
+              <button type="button" class="${accentPrefs.sync ? 'active' : 'ghost'} xs fixed" data-action="accent-sync" aria-pressed="${accentPrefs.sync}">
+                ${accentPrefs.sync ? 'Synced' : 'Sync Both'}
+              </button>
+            </div>
+            <div class="accent-swatches" role="group" aria-label="Preset accent colors">
+              ${ACCENT_PRESETS.map((p) => `
+                <button type="button" class="accent-swatch ${currentHex === p.hex ? 'is-selected' : ''}" data-action="accent-preset" data-hex="${p.hex}" style="--swatch:${p.hex}" title="${esc(p.name)}" aria-label="${esc(p.name)}"></button>
+              `).join('')}
+            </div>
+            <div class="accent-custom-row">
+              <label class="accent-native-wrap" title="Pick custom color">
+                <input id="accent-color-picker" class="accent-native-input" type="color" value="${currentHex}" aria-label="Custom accent color picker">
+              </label>
+              <input id="accent-hex-input" class="accent-hex-input" type="text" maxlength="7" spellcheck="false" autocomplete="off" value="${currentHex.toUpperCase()}" placeholder="#D8FF3E" aria-label="Custom accent hex code">
+            </div>
+          </div>
+        `;
+      })()}
+
+      <div class="card">
+        <div class="row" style="margin-bottom:8px">
+          <div>
+            <b>Backups</b>
+            <div class="muted">Last backup: ${state.lastBackup ? new Date(state.lastBackup).toDateString() : 'Never'}</div>
+          </div>
+          ${isNative ? `<button class="sm fixed ${state.autoBackup ? 'active' : 'ghost'}" data-action="toggle-autobackup">Auto: ${state.autoBackup ? 'ON' : 'OFF'}</button>` : ''}
+        </div>
+        <div class="backup-grid">
+          <button class="tonal" data-action="export-json">Export JSON</button>
+          <button class="tonal" data-action="export-csv">Export CSV</button>
+          <button class="tonal" data-action="import-json">Import JSON</button>
+          <button class="tonal" data-action="import-csv">Import CSV</button>
+          ${isNative ? `
+            <button class="tonal" data-action="run-autobackup">Save Backup</button>
+            <button class="tonal" data-action="restore-autobackup">Restore Backup</button>
+          ` : ''}
+        </div>
+        <input id="file-import" type="file" accept=".json" hidden>
+        <input id="file-csv-import" type="file" accept=".csv,text/csv" hidden>
+      </div>
+
+      <div class="card">
+        <div style="margin-bottom:8px">
+          <b>Optional Cloud Sync</b>
+          <div class="muted">Sync JSON backup to a Firebase RTDB URL (e.g. <code>https://.../ironlog.json</code>)</div>
+        </div>
+        <input id="cloud-url" type="url" placeholder="https://your-project.firebaseio.com/ironlog.json" value="${esc(state.cloudSync?.url || '')}" style="margin-bottom:8px">
+        <div class="cloud-grid" style="margin-top:0">
+          <button class="tonal sm" data-action="cloud-push">Push to Cloud</button>
+          <button class="tonal sm" data-action="cloud-pull">Pull from Cloud</button>
+        </div>
       </div>
     </div>
   `;
@@ -2414,6 +2594,7 @@ function renderNavBadge(key) {
 
 function render(resetScroll = false, animateTab = false) {
   document.documentElement.classList.toggle('light', state.theme === 'light');
+  applyAccentTheme(state.theme);
 
   const views = {
     workout: viewWorkout,
@@ -2780,6 +2961,46 @@ document.addEventListener('click', async (e) => {
   if (action === 'toggle-theme') {
     triggerSquash(btn);
     toggleThemeWithWipe(btn);
+    return;
+  }
+  if (action === 'accent-edit-mode') {
+    haptic(6);
+    ui.accentEditMode = btn.dataset.mode === 'light' ? 'light' : 'dark';
+    render();
+    return;
+  }
+  if (action === 'accent-sync') {
+    haptic(8);
+    accentPrefs.sync = !accentPrefs.sync;
+    if (accentPrefs.sync) {
+      const mode = ui.accentEditMode || (state.theme === 'light' ? 'light' : 'dark');
+      const hex = accentPrefs[mode];
+      accentPrefs.dark = hex;
+      accentPrefs.light = hex;
+    }
+    saveAccentPrefs();
+    applyAccentTheme(state.theme);
+    render();
+    return;
+  }
+  if (action === 'accent-preset') {
+    haptic(8);
+    const mode = ui.accentEditMode || (state.theme === 'light' ? 'light' : 'dark');
+    if (setAccentForMode(mode, btn.dataset.hex)) {
+      if (state.theme !== mode && !accentPrefs.sync) {
+        toast(`Saved for ${mode === 'dark' ? 'Dark' : 'Light'} Mode`);
+      }
+      render();
+    }
+    return;
+  }
+  if (action === 'accent-reset') {
+    haptic(10);
+    accentPrefs = { ...DEFAULT_ACCENTS };
+    saveAccentPrefs();
+    applyAccentTheme(state.theme);
+    toast('Accents reset to default');
+    render();
     return;
   }
   if (action === 'toggle-wake') {
@@ -3967,6 +4188,24 @@ document.addEventListener('change', async (e) => {
 });
 
 document.addEventListener('input', async (e) => {
+  if (e.target.id === 'accent-color-picker') {
+    const mode = ui.accentEditMode || (state.theme === 'light' ? 'light' : 'dark');
+    if (setAccentForMode(mode, e.target.value)) {
+      syncAccentPickerDOM('color');
+      refreshProgressChartsIfMounted();
+    }
+    return;
+  }
+  if (e.target.id === 'accent-hex-input') {
+    const norm = normalizeHex(e.target.value);
+    if (norm) {
+      const mode = ui.accentEditMode || (state.theme === 'light' ? 'light' : 'dark');
+      setAccentForMode(mode, norm);
+      syncAccentPickerDOM('hex');
+      refreshProgressChartsIfMounted();
+    }
+    return;
+  }
   if (e.target.id === 'plate-target') {
     ui.plateTargetDisp = Number(e.target.value) || 0;
     const resEl = $('#plate-result');
@@ -4407,6 +4646,7 @@ function setupFluidInteractions() {
 
 (async () => {
   try {
+    applyAccentTheme();
     state = await DB.get();
     if (!state) {
       state = {
