@@ -195,8 +195,229 @@ const ui = {
   calMonth: today().slice(0, 7),
   selectedHistoryDate: today(),
   navBadges: {}, // e.g. { settings: true } for dot or { progress: 2 } for count pill
-  accentEditMode: null // null follows current theme; 'dark' | 'light' when user explicitly picks
+  accentEditMode: null, // null follows current theme; 'dark' | 'light' when user explicitly picks
+  detail: null // { type: 'streak'|'workouts'|'month'|'cal-jump'|'muscle-chart'|'muscle-volume', ... }
 };
+
+// --- Non-Schema Detail Preferences (localStorage) ---
+const DETAIL_PREFS_KEY = 'ironlog_detail_prefs_v1';
+const DEFAULT_DETAIL_PREFS = { weeklyGoal: 1, muscleTargets: {} };
+
+function loadDetailPrefs() {
+  try {
+    const raw = localStorage.getItem(DETAIL_PREFS_KEY);
+    if (!raw) return { weeklyGoal: 1, muscleTargets: {}, proteinEntries: {}, compactPill: false, hidePillOnScroll: false };
+    const parsed = JSON.parse(raw);
+    const goal = Math.min(7, Math.max(1, Math.round(Number(parsed?.weeklyGoal) || 1)));
+    const targets = {};
+    if (parsed?.muscleTargets && typeof parsed.muscleTargets === 'object') {
+      Object.entries(parsed.muscleTargets).forEach(([k, v]) => {
+        const min = Math.max(0, Math.round(Number(v?.min) || 0));
+        const max = Math.max(min + 1, Math.round(Number(v?.max) || 20));
+        targets[k] = { min, max };
+      });
+    }
+    const entries = parsed?.proteinEntries && typeof parsed.proteinEntries === 'object' ? parsed.proteinEntries : {};
+    return {
+      weeklyGoal: goal,
+      muscleTargets: targets,
+      proteinEntries: entries,
+      compactPill: Boolean(parsed?.compactPill),
+      hidePillOnScroll: Boolean(parsed?.hidePillOnScroll)
+    };
+  } catch {
+    return { weeklyGoal: 1, muscleTargets: {}, proteinEntries: {}, compactPill: false, hidePillOnScroll: false };
+  }
+}
+
+let detailPrefs = loadDetailPrefs();
+
+function saveDetailPrefs() {
+  try {
+    localStorage.setItem(DETAIL_PREFS_KEY, JSON.stringify(detailPrefs));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getMuscleTarget(muscle) {
+  const custom = detailPrefs.muscleTargets?.[muscle];
+  if (custom) return { min: custom.min, max: custom.max };
+  return { min: 10, max: 20 };
+}
+
+function toTitleCase(str) {
+  return String(str || '').replace(/\b([a-z])/g, (m) => m.toUpperCase());
+}
+
+function inferSessionSplit(dayLogs) {
+  if (!dayLogs || !dayLogs.length) return 'Free';
+  const exSet = new Set(dayLogs.map((l) => l.ex.toLowerCase()));
+  let bestName = 'Free';
+  let bestScore = 0;
+  (state.sp || []).forEach((sp) => {
+    (sp.days || []).forEach((d) => {
+      if (!d.e || !d.e.length) return;
+      let match = 0;
+      d.e.forEach((n) => {
+        if (exSet.has(n.toLowerCase())) match += 1;
+      });
+      if (match > bestScore && (match >= 2 || match / Math.max(1, exSet.size) >= 0.5)) {
+        bestScore = match;
+        bestName = d.n;
+      }
+    });
+  });
+  return bestName;
+}
+
+function getAllSessionsMeta() {
+  const byDate = {};
+  (state.logs || []).forEach((l) => {
+    if (!l.sets || !l.sets.length) return;
+    if (!byDate[l.d]) byDate[l.d] = [];
+    byDate[l.d].push(l);
+  });
+  return Object.keys(byDate)
+    .sort((a, b) => (a < b ? 1 : -1))
+    .map((date) => {
+      const logs = byDate[date];
+      let workingSets = 0;
+      let volume = 0;
+      const muscles = {};
+      logs.forEach((l) => {
+        const m = getMuscle(l.ex) || 'Custom';
+        l.sets.forEach((s) => {
+          if (isWarmupSet(s)) return;
+          workingSets += 1;
+          muscles[m] = (muscles[m] || 0) + 1;
+          volume += (Number(s.r) || 0) * toDisplayWeight(s.w || 0);
+        });
+      });
+      const dur = Number(state.sessions?.[date]?.durationSec) || 0;
+      return {
+        date,
+        logs,
+        split: inferSessionSplit(logs),
+        exerciseCount: logs.length,
+        workingSets,
+        volume: Math.round(volume),
+        durationSec: dur > 0 ? dur : 0,
+        muscles,
+        exercises: logs.map((l) => l.ex)
+      };
+    });
+}
+
+function computeStreakStats(goal) {
+  const uniqueDates = [...new Set((state.logs || []).filter((l) => l.sets && l.sets.length).map((l) => l.d))];
+  const dayTags = state.dayTags || {};
+  const byWeek = {};
+  uniqueDates.forEach((d) => {
+    const wk = weekStart(d);
+    byWeek[wk] = (byWeek[wk] || 0) + 1;
+  });
+
+  const curWk = weekStart(today());
+  // Current streak (don't break current streak mid-week if current week hasn't finished yet)
+  let current = 0;
+  let cursor = curWk;
+  if ((byWeek[cursor] || 0) < goal) {
+    cursor = shiftDays(cursor, -7);
+  }
+  while ((byWeek[cursor] || 0) >= goal) {
+    current += 1;
+    cursor = shiftDays(cursor, -7);
+  }
+
+  // All-time longest streak & weekly completion rate across tracked window
+  const allDates = [...uniqueDates, ...Object.keys(dayTags).filter((d) => dayTags[d])].sort();
+  let longest = 0;
+  let completionPct = 0;
+  if (allDates.length) {
+    const firstWk = weekStart(allDates[0]);
+    let w = firstWk;
+    let run = 0;
+    let totalWks = 0;
+    let metWks = 0;
+    while (w <= curWk) {
+      totalWks += 1;
+      const met = (byWeek[w] || 0) >= goal;
+      if (met) {
+        metWks += 1;
+        run += 1;
+        if (run > longest) longest = run;
+      } else {
+        run = 0;
+      }
+      w = shiftDays(w, 7);
+    }
+    completionPct = totalWks > 0 ? Math.round((metWks / totalWks) * 100) : 0;
+  }
+
+  // Last 12 weeks strip (oldest -> newest)
+  const history12 = [];
+  for (let i = 11; i >= 0; i--) {
+    const ws = shiftDays(curWk, -7 * i);
+    const count = byWeek[ws] || 0;
+    history12.push({
+      weekStart: ws,
+      label: ws.slice(5),
+      count,
+      goal,
+      met: count >= goal,
+      isCurrent: i === 0
+    });
+  }
+
+  return { current, longest, completionPct, byWeek, history12, uniqueDates };
+}
+
+function getMonthPRCount(ym) {
+  const seen = {};
+  let prs = 0;
+  const sorted = [...(state.logs || [])].sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : 0));
+  sorted.forEach((l) => {
+    if (!l.sets || !l.sets.length) return;
+    const isTimed = getExKind(l.ex) === 'timed';
+    l.sets.forEach((s) => {
+      if (isWarmupSet(s)) return;
+      const val = isTimed ? (Number(s.sec ?? s.r) || 0) : calc1RM(Number(s.w) || 0, Number(s.r) || 0);
+      if (val <= 0) return;
+      const prev = seen[l.ex];
+      if (prev != null && val > prev && l.d.startsWith(ym)) prs += 1;
+      if (prev == null || val > prev) seen[l.ex] = val;
+    });
+  });
+  return prs;
+}
+
+function shiftMonthStr(ym, delta) {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function openDetailModal(spec) {
+  haptic(6);
+  ui.modal = 'detail';
+  ui.detail = { ...spec };
+  document.documentElement.classList.add('modal-open');
+  document.body.classList.add('modal-open');
+  try {
+    if (!history.state?.ironlogDetail) {
+      history.pushState({ ironlogDetail: true }, '');
+    }
+  } catch {
+    // Ignore history API errors in restricted WebViews
+  }
+  render();
+}
+
+function unlockModalScroll() {
+  document.documentElement.classList.remove('modal-open');
+  document.body.classList.remove('modal-open');
+}
 
 // --- Accent Color Theme Engine ---
 const ACCENT_STORAGE_KEY = 'ironlog_accents_v1';
@@ -382,7 +603,10 @@ const motion = {
   modalOrigin: { x: 50, y: 50 }, // viewport %
   tabDir: null, // 'right' | 'left' | null
   navRect: null,
+  navRaf: null,
   glideRects: {},
+  glideScrolls: {},
+  glideRafs: {},
   lastCheckedKey: null,
   lastPRKey: null,
   rowPRBadges: {}, // { [rowKey]: { label, isBaseline } }
@@ -433,17 +657,23 @@ function recordModalOrigin(el) {
   };
 }
 
-function closeModalSmooth() {
+function closeModalSmooth(fromPopstate = false) {
   if (!ui.modal || motion.modalClosing) return;
+  const hadDetailHistory = ui.modal === 'detail' && !fromPopstate && Boolean(history.state?.ironlogDetail);
   const resetTransient = () => {
     ui.modal = null;
+    ui.detail = null;
     ui.editExIdx = null;
     ui.editSplitIdx = null;
     ui.draftSplit = null;
     ui.swapEx = null;
     ui.swapSearch = '';
     ui.proteinManage = false;
+    unlockModalScroll();
   };
+  if (hadDetailHistory) {
+    try { history.back(); } catch { /* ignore */ }
+  }
   const backdrop = $('#modal .modal-backdrop');
   if (!backdrop || prefersReducedMotion()) {
     resetTransient();
@@ -641,74 +871,151 @@ function renderSearchExpand(key, placeholder, value) {
   `;
 }
 
-function syncGlideIndicators() {
+function getActivePillKey(pill) {
+  if (!pill) return '';
+  return pill.dataset.sd ?? pill.dataset.sub ?? pill.dataset.mode ?? pill.dataset.m ?? pill.textContent.trim();
+}
+
+function syncGlideIndicators(opts = {}) {
+  const snapOnly = Boolean(opts.snapOnly);
+
   // Floating Dock Active Pill Glide (inside .dock-pill only)
   const dockPill = document.querySelector('#nav .dock-pill');
   if (dockPill) {
     let glide = dockPill.querySelector('.nav-glide');
+    const isNewGlide = !glide;
     if (!glide) {
       glide = document.createElement('div');
       glide.className = 'nav-glide';
       dockPill.prepend(glide);
     }
+    if (motion.navRaf) {
+      cancelAnimationFrame(motion.navRaf);
+      motion.navRaf = null;
+    }
     const activeBtn = dockPill.querySelector('button.dock-btn.active');
-    if (activeBtn) {
+    if (activeBtn && activeBtn.offsetWidth > 0) {
       const targetX = activeBtn.offsetLeft;
       const targetW = activeBtn.offsetWidth;
-      if (motion.navRect && (motion.navRect.x !== targetX || motion.navRect.w !== targetW)) {
+      const prev = motion.navRect;
+
+      if (snapOnly || !prev || (isNewGlide && prev.x === targetX && prev.w === targetW)) {
+        // Snap immediately without flying from (0,0,width:0)
         glide.style.transition = 'none';
-        glide.style.transform = `translate3d(${motion.navRect.x}px, 0, 0)`;
-        glide.style.width = `${motion.navRect.w}px`;
+        glide.style.opacity = '1';
+        glide.style.transform = `translate3d(${targetX}px, 0, 0)`;
+        glide.style.width = `${targetW}px`;
         void glide.offsetWidth;
         glide.style.transition = '';
+      } else if (isNewGlide && (prev.x !== targetX || prev.w !== targetW)) {
+        // Seed freshly created node at prev rect, flush, then animate on next frame
+        glide.style.transition = 'none';
+        glide.style.opacity = '1';
+        glide.style.transform = `translate3d(${prev.x}px, 0, 0)`;
+        glide.style.width = `${prev.w}px`;
+        void glide.offsetWidth;
+        motion.navRaf = requestAnimationFrame(() => {
+          motion.navRaf = null;
+          glide.style.transition = '';
+          glide.style.transform = `translate3d(${targetX}px, 0, 0)`;
+          glide.style.width = `${targetW}px`;
+        });
+      } else {
+        // Persistent node: smoothly transition from live interpolated position to target
+        glide.style.opacity = '1';
+        glide.style.transform = `translate3d(${targetX}px, 0, 0)`;
+        glide.style.width = `${targetW}px`;
       }
-      glide.style.opacity = '1';
-      glide.style.transform = `translate3d(${targetX}px, 0, 0)`;
-      glide.style.width = `${targetW}px`;
       motion.navRect = { x: targetX, w: targetW };
-    } else {
+    } else if (!activeBtn) {
+      glide.style.transition = 'none';
       glide.style.opacity = '0';
+      void glide.offsetWidth;
+      glide.style.transition = '';
       motion.navRect = null;
     }
   }
 
-  // Pill Bar Glides
+  // Pill Bar Glides (Workout split selector, Progress filters, Chart modes, Picker muscle chips)
   document.querySelectorAll('.pill-bar[data-glide-id]').forEach((bar) => {
     const gid = bar.dataset.glideId;
     const activePill = bar.querySelector('.pill.active');
     if (!activePill) return;
+
+    // Restore saved horizontal scroll before any scroll-into-view check
+    if (motion.glideScrolls[gid] != null && bar.scrollLeft !== motion.glideScrolls[gid]) {
+      bar.scrollLeft = motion.glideScrolls[gid];
+    }
+
+    const targetX = activePill.offsetLeft;
+    const targetY = activePill.offsetTop;
+    const targetW = activePill.offsetWidth;
+    const targetH = activePill.offsetHeight;
+    if (targetW <= 0 || targetH <= 0) return;
+
     bar.classList.add('has-glide');
     let glide = bar.querySelector('.pill-glide');
+    const isNewGlide = !glide;
     if (!glide) {
       glide = document.createElement('div');
       glide.className = 'pill-glide';
       bar.prepend(glide);
     }
-    const targetX = activePill.offsetLeft;
-    const targetW = activePill.offsetWidth;
+
+    if (motion.glideRafs[gid]) {
+      cancelAnimationFrame(motion.glideRafs[gid]);
+      motion.glideRafs[gid] = null;
+    }
+
+    const activeKey = getActivePillKey(activePill);
     const prev = motion.glideRects[gid];
-    if (prev && (prev.x !== targetX || prev.w !== targetW)) {
+    const shouldAnimate =
+      !snapOnly &&
+      prev &&
+      prev.key !== activeKey &&
+      (prev.x !== targetX || prev.y !== targetY || prev.w !== targetW || prev.h !== targetH);
+
+    if (isNewGlide && shouldAnimate) {
+      // Fresh DOM bar after render(): seed at prev synchronously, flush, then animate on next frame
       glide.style.transition = 'none';
-      glide.style.transform = `translate3d(${prev.x}px, 0, 0)`;
+      glide.style.transform = `translate3d(${prev.x}px, ${prev.y}px, 0)`;
       glide.style.width = `${prev.w}px`;
+      glide.style.height = `${prev.h}px`;
       void glide.offsetWidth;
-      glide.style.transition = '';
-    } else if (!prev) {
+      motion.glideRafs[gid] = requestAnimationFrame(() => {
+        motion.glideRafs[gid] = null;
+        glide.style.transition = '';
+        glide.style.transform = `translate3d(${targetX}px, ${targetY}px, 0)`;
+        glide.style.width = `${targetW}px`;
+        glide.style.height = `${targetH}px`;
+      });
+    } else if (snapOnly || !shouldAnimate) {
+      // First mount, resize, or unrelated tab re-render: snap pixel-exactly with zero jump
       glide.style.transition = 'none';
-    }
-    glide.style.transform = `translate3d(${targetX}px, 0, 0)`;
-    glide.style.width = `${targetW}px`;
-    if (!prev) {
+      glide.style.transform = `translate3d(${targetX}px, ${targetY}px, 0)`;
+      glide.style.width = `${targetW}px`;
+      glide.style.height = `${targetH}px`;
       void glide.offsetWidth;
       glide.style.transition = '';
+    } else {
+      // Persistent DOM bar (e.g., picker-muscle): smoothly transition from live interpolated rect
+      glide.style.transform = `translate3d(${targetX}px, ${targetY}px, 0)`;
+      glide.style.width = `${targetW}px`;
+      glide.style.height = `${targetH}px`;
     }
-    motion.glideRects[gid] = { x: targetX, w: targetW };
-    // Keep active pill scrolled into view on overflow bars
-    if (bar.scrollWidth > bar.clientWidth + 4) {
+
+    motion.glideRects[gid] = { x: targetX, y: targetY, w: targetW, h: targetH, key: activeKey };
+
+    // Keep active pill scrolled into view independently without corrupting glide coordinates
+    if (bar.scrollWidth > bar.clientWidth + 4 && !snapOnly) {
       const viewLeft = bar.scrollLeft;
       const viewRight = viewLeft + bar.clientWidth;
       if (targetX < viewLeft || targetX + targetW > viewRight) {
-        bar.scrollTo({ left: Math.max(0, targetX - bar.clientWidth / 2 + targetW / 2), behavior: 'smooth' });
+        const nextLeft = Math.max(0, targetX - bar.clientWidth / 2 + targetW / 2);
+        motion.glideScrolls[gid] = nextLeft;
+        requestAnimationFrame(() => {
+          bar.scrollTo({ left: nextLeft, behavior: 'smooth' });
+        });
       }
     }
   });
@@ -1162,11 +1469,11 @@ function renderPRWallList() {
     const kindTag = p.kind === 'bodyweight' ? ' · BW' : p.kind === 'timed' ? ' · Timed' : '';
     if (p.kind === 'timed') {
       return `
-        <div class="card pr-card">
-          <button class="pr-card-head" data-action="open-ex-history" data-ex="${esc(p.ex)}">
-            <b>${esc(p.ex)}</b>
-            <span class="muted" style="display:inline-flex;align-items:center;gap:6px">${musclePillHtml(muscle || 'Custom')}${kindTag}</span>
-          </button>
+        <div class="card pr-card is-drilldown" role="button" tabindex="0" data-action="open-detail" data-detail="pr-deep" data-ex="${esc(p.ex)}">
+          <div class="pr-card-head">
+            <b>${esc(toTitleCase(p.ex))}</b>
+            <span class="muted" style="display:inline-flex;align-items:center;gap:6px">${musclePillHtml(muscle || 'Custom')}${kindTag}<span class="drill-hint" aria-hidden="true">↗</span></span>
+          </div>
           <div class="stat-pill" style="margin-top:8px">
             <div class="label">Best Hold</div>
             <div class="val num">${p.maxSec}s</div>
@@ -1183,11 +1490,11 @@ function renderPRWallList() {
       : `@ ${toDisplayWeight(p.maxRepsW)}${u}`;
     const est1RMLabel = p.max1RM > 0 ? `${Math.round(toDisplayWeight(p.max1RM) * 10) / 10}${u}` : '—';
     return `
-      <div class="card pr-card">
-        <button class="pr-card-head" data-action="open-ex-history" data-ex="${esc(p.ex)}">
-          <b>${esc(p.ex)}</b>
-          <span class="muted" style="display:inline-flex;align-items:center;gap:6px">${musclePillHtml(muscle || 'Custom')}${kindTag}</span>
-        </button>
+      <div class="card pr-card is-drilldown" role="button" tabindex="0" data-action="open-detail" data-detail="pr-deep" data-ex="${esc(p.ex)}">
+        <div class="pr-card-head">
+          <b>${esc(toTitleCase(p.ex))}</b>
+          <span class="muted" style="display:inline-flex;align-items:center;gap:6px">${musclePillHtml(muscle || 'Custom')}${kindTag}<span class="drill-hint" aria-hidden="true">↗</span></span>
+        </div>
         <div class="pr-grid" style="margin-top:8px">
           <div class="stat-pill">
             <div class="label">Max Wt</div>
@@ -1454,7 +1761,10 @@ function viewWorkout() {
             ${isRunning ? '<span class="hero-live-dot" aria-hidden="true"></span>' : ''}
             <span>${isToday ? (isRunning ? 'Today · Active Session' : elapsed > 0 ? 'Today · Logged' : 'Today · Split') : 'Editing Past Day'}</span>
           </div>
-          <div class="hero-split-title">${esc(splitTitle)}</div>
+          <div class="hero-split-row">
+            <div class="hero-split-title">${esc(splitTitle)}</div>
+            ${ui.splitDay ? `<button type="button" class="hero-info-btn" data-action="open-detail" data-detail="split-blueprint" data-sd="${esc(ui.splitDay)}" aria-label="Split Blueprint" title="Split Blueprint">ⓘ</button>` : ''}
+          </div>
           <div class="hero-date-row">
             <span class="hero-date-text">${esc(prettyDate)}</span>
             <input class="hero-date-input" type="date" data-change="active-date" value="${date}" max="${today()}" aria-label="Active workout date">
@@ -1551,6 +1861,7 @@ function viewWorkout() {
                 <span class="ex-badge ${count ? 'has-sets' : ''} ${isAllDone ? 'all-done' : ''}">${count ? `${isAllDone ? '✓ ' : ''}${doneCount}/${count}` : 'Log'}</span>
               </button>
               <div class="ex-head-actions">
+                <button type="button" class="ex-chip-btn" data-action="open-detail" data-detail="ex-hub" data-ex="${esc(exName)}" aria-label="Open ${esc(exName)} hub" title="Exercise Hub (History, Warm-Up, Notes)">ⓘ</button>
                 <button type="button" class="ex-chip-btn ${persistentNote ? 'has-note' : ''}" data-action="toggle-ex-note" data-ex="${esc(exName)}" aria-label="Exercise cues" title="Exercise cues / notes">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
                 </button>
@@ -1579,18 +1890,8 @@ function viewHistory() {
   const uniqueDates = [...new Set(state.logs.filter((l) => l.sets && l.sets.length).map((l) => l.d))].sort();
   const totalWorkouts = uniqueDates.length;
   const dayTags = state.dayTags || {};
-  const activeDates = [...new Set([...uniqueDates, ...Object.keys(dayTags).filter((d) => dayTags[d])])];
-
-  const loggedWeeks = new Set(activeDates.map(weekStart));
-  let streak = 0;
-  let cursor = weekStart(today());
-  if (!loggedWeeks.has(cursor)) {
-    cursor = shiftDays(cursor, -7);
-  }
-  while (loggedWeeks.has(cursor)) {
-    streak += 1;
-    cursor = shiftDays(cursor, -7);
-  }
+  const streakStats = computeStreakStats(detailPrefs.weeklyGoal);
+  const streak = streakStats.current;
 
   const thisMonth = today().slice(0, 7);
   const monthWorkouts = uniqueDates.filter((d) => d.startsWith(thisMonth)).length;
@@ -1640,29 +1941,41 @@ function viewHistory() {
   return `
     <h2>History & Consistency</h2>
     <div class="bento-stats">
-      <div class="bento-card bento-streak">
+      <div class="bento-card bento-streak is-drilldown" role="button" tabindex="0" data-action="open-detail" data-detail="streak" aria-label="Open Streak and Consistency Details">
         <div>
-          <div class="bento-label">Week Streak</div>
+          <div class="bento-top-row">
+            <div class="bento-label">Week Streak</div>
+            <span class="drill-hint" aria-hidden="true">↗</span>
+          </div>
           <div class="bento-val num">${streak}w</div>
-          <div class="bento-sub num">${weekLoggedCount} session${weekLoggedCount === 1 ? '' : 's'} this week</div>
+          <div class="bento-sub num">${weekLoggedCount}/${detailPrefs.weeklyGoal} this week</div>
         </div>
         <div class="week-dots" aria-label="Current week activity">${weekDots}</div>
       </div>
-      <div class="bento-card bento-compact">
-        <div class="bento-label">Workouts</div>
+      <div class="bento-card bento-compact is-drilldown" role="button" tabindex="0" data-action="open-detail" data-detail="workouts" aria-label="Open All-Time Workout Overview">
+        <div class="bento-top-row">
+          <div class="bento-label">Workouts</div>
+          <span class="drill-hint" aria-hidden="true">↗</span>
+        </div>
         <div class="bento-val num">${totalWorkouts}</div>
       </div>
-      <div class="bento-card bento-compact">
-        <div class="bento-label">This Month</div>
+      <div class="bento-card bento-compact is-drilldown" role="button" tabindex="0" data-action="open-detail" data-detail="month" aria-label="Open Monthly Summary">
+        <div class="bento-top-row">
+          <div class="bento-label">This Month</div>
+          <span class="drill-hint" aria-hidden="true">↗</span>
+        </div>
         <div class="bento-val num">${monthWorkouts}</div>
       </div>
     </div>
 
     <div class="card">
       <div class="row" style="margin-bottom:12px">
-        <button class="ghost sm fixed" data-action="cal-prev">←</button>
-        <div style="text-align:center;font-weight:800;letter-spacing:-0.015em">${monthName}</div>
-        <button class="ghost sm fixed" data-action="cal-next">→</button>
+        <button class="ghost sm fixed" data-action="cal-prev" aria-label="Previous month">←</button>
+        <button type="button" class="cal-month-btn is-drilldown" data-action="open-detail" data-detail="cal-jump" aria-label="Jump to month and year">
+          <span>${monthName}</span>
+          <span class="drill-hint" aria-hidden="true">▾</span>
+        </button>
+        <button class="ghost sm fixed" data-action="cal-next" aria-label="Next month">→</button>
       </div>
       <div class="cal-grid cal-weekdays">
         <span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span>
@@ -1670,12 +1983,13 @@ function viewHistory() {
       <div class="cal-grid">${cells.join('')}</div>
     </div>
 
-    <div class="card">
+    <div class="card ${dayLogs.length ? 'is-drilldown' : ''}" ${dayLogs.length ? `role="button" tabindex="0" data-action="open-detail" data-detail="session" data-date="${esc(ui.selectedHistoryDate)}"` : ''}>
       <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
-        <div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <b>${esc(ui.selectedHistoryDate)}</b>
-          ${dayDur ? `<span class="muted num" style="margin-left:8px">${formatDur(dayDur)}</span>` : ''}
-          ${selTag ? `<span class="ss-tag" style="margin-left:6px">${esc(selTag.toUpperCase())}</span>` : ''}
+          ${dayDur ? `<span class="muted num">${formatDur(dayDur)}</span>` : ''}
+          ${selTag ? `<span class="ss-tag">${esc(selTag.toUpperCase())}</span>` : ''}
+          ${dayLogs.length ? '<span class="drill-hint" aria-hidden="true">↗</span>' : ''}
         </div>
         <div class="row fixed" style="gap:4px">
           <button class="${selTag === 'rest' ? 'active' : 'ghost'} xs" data-action="toggle-day-tag" data-tag="rest" data-date="${ui.selectedHistoryDate}">Rest</button>
@@ -1705,7 +2019,7 @@ function renderExLibraryRows() {
   const items = getFilteredLibraryList();
   if (!items.length) return '<p class="muted">No exercises match your filter.</p>';
   return items.map((e) => `
-    <div class="row ex-lib-row">
+    <div class="row ex-lib-row is-drilldown" data-action="open-detail" data-detail="ex-hub" data-ex="${esc(e.n)}">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
         <b class="ex-lib-name">${esc(e.n)}</b>
         ${musclePillHtml(e.m)}
@@ -1987,14 +2301,17 @@ function renderMuscleGroupCard(groupData, mode) {
   }
 
   return `
-    <div class="card muscle-chart-card">
-      <button type="button" class="mg-head-btn ${isCollapsed ? 'is-collapsed' : ''}" data-action="toggle-mg-collapse" data-group="${esc(groupData.name)}" style="margin-bottom:${isCollapsed ? '0' : '8px'}">
-        <span style="display:flex;align-items:center;gap:8px">
-          <b style="font-size:15px">${esc(groupData.name)}</b>
-          <span class="muted" style="font-size:12px">${groupData.series.length} exercise${groupData.series.length > 1 ? 's' : ''}</span>
-        </span>
-        <span class="mg-chevron">▾</span>
-      </button>
+    <div class="card muscle-chart-card is-drilldown" data-action="open-detail" data-detail="muscle-chart" data-group="${esc(groupData.name)}">
+      <div class="row" style="margin-bottom:${isCollapsed ? '0' : '8px'};gap:6px">
+        <button type="button" class="mg-head-btn ${isCollapsed ? 'is-collapsed' : ''}" data-action="toggle-mg-collapse" data-group="${esc(groupData.name)}">
+          <span style="display:flex;align-items:center;gap:8px">
+            <b style="font-size:15px">${esc(groupData.name)}</b>
+            <span class="muted" style="font-size:12px">${groupData.series.length} exercise${groupData.series.length > 1 ? 's' : ''}</span>
+          </span>
+          <span class="mg-chevron">▾</span>
+        </button>
+        <button type="button" class="mg-expand-btn fixed" data-action="open-detail" data-detail="muscle-chart" data-group="${esc(groupData.name)}" aria-label="Expand ${esc(groupData.name)} analytics" title="Expand analytics">↗</button>
+      </div>
       ${isCollapsed ? '' : `
         <div class="chart-legend" style="margin-top:0;margin-bottom:8px">
           ${groupData.series.map((s) => {
@@ -2075,17 +2392,22 @@ function viewProgress() {
         </div>
       </div>
       <div class="card">
-        <p class="muted" style="margin-bottom:10px">Target zone: 10–20 working sets / week per muscle (warmups excluded).</p>
+        <p class="muted" style="margin-bottom:10px">Tap any muscle to inspect weekly breakdown &amp; customize its target zone (warmups excluded).</p>
         ${Object.entries(counts).map(([m, c]) => {
-          const pct = Math.min(100, (c / 20) * 100);
-          const inZone = c >= 10 && c <= 20;
+          const tgt = getMuscleTarget(m);
+          const pct = Math.min(100, (c / Math.max(1, tgt.max)) * 100);
+          const inZone = c >= tgt.min && c <= tgt.max;
+          const isHigh = c > tgt.max;
           return `
-            <div class="mv-row">
+            <div class="mv-row is-drilldown" role="button" tabindex="0" data-action="open-detail" data-detail="muscle-volume" data-muscle="${esc(m)}" aria-label="Inspect ${esc(m)} weekly volume">
               <div class="row" style="margin-bottom:4px">
                 <span style="font-weight:600">${esc(m)}</span>
-                <span class="num fixed" style="color:${inZone ? 'var(--success)' : c > 20 ? 'var(--warning)' : 'var(--muted)'}">${c} sets</span>
+                <span style="display:inline-flex;align-items:center;gap:6px;flex:none">
+                  <span class="num" style="color:${inZone ? 'var(--success)' : isHigh ? 'var(--warning)' : 'var(--muted)'};font-size:13px">${c} sets</span>
+                  <span class="drill-hint" aria-hidden="true">›</span>
+                </span>
               </div>
-              <div class="mv-track"><div class="mv-fill ${inZone ? 'in-zone' : ''}" style="width:${pct}%"></div></div>
+              <div class="mv-track"><div class="mv-fill ${inZone ? 'in-zone' : ''}" style="width:${pct}%${isHigh ? ';background:var(--warning)' : ''}"></div></div>
             </div>
           `;
         }).join('')}
@@ -2407,24 +2729,71 @@ function viewModal() {
 
   if (ui.modal === 'summary' && ui.summaryData) {
     const s = ui.summaryData;
-    return `
-      <div class="modal-backdrop">
-        <div class="modal-card">
-          <h2 style="margin-top:0">Workout Complete</h2>
-          <p class="muted" style="margin-bottom:10px">${esc(s.date)}</p>
-          <div class="stat-grid">
-            <div class="stat-pill"><div class="label">Duration</div><div class="val num">${formatDur(s.durationSec)}</div></div>
-            <div class="stat-pill"><div class="label">Sets</div><div class="val num">${s.workingSets}</div></div>
-            <div class="stat-pill"><div class="label">Volume</div><div class="val num">${s.volume} ${unitLabel()}</div></div>
-          </div>
-          <div class="card">
-            <div><b>Exercises:</b> ${s.exerciseCount}</div>
-            ${s.prs.length ? `<div style="margin-top:6px;color:var(--accent)"><b>PRs Hit:</b> ${esc(s.prs.join(', '))}</div>` : '<div class="muted" style="margin-top:6px">Solid session logged!</div>'}
-          </div>
-          <button class="primary" data-action="close-modal" style="width:100%">Done</button>
+    const u = unitLabel();
+    const volDelta = s.prevSession ? Math.round((s.volume - s.prevSession.volume) * 10) / 10 : null;
+    const volPct = s.prevSession && s.prevSession.volume > 0 ? Math.round(((s.volume - s.prevSession.volume) / s.prevSession.volume) * 100) : null;
+    const setsDelta = s.prevSession ? s.workingSets - s.prevSession.workingSets : null;
+    const durMins = Math.round((s.durationSec || 0) / 60);
+
+    const body = `
+      <div class="dm-kpi-grid">
+        <button type="button" class="dm-kpi is-drilldown" data-action="summary-edit-dur" style="border:0;text-align:left">
+          <div class="dm-kpi-label">Duration ✎</div>
+          <div class="dm-kpi-val is-accent">${formatDur(s.durationSec)}</div>
+          <div class="dm-kpi-sub">tap to edit</div>
+        </button>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Sets</div>
+          <div class="dm-kpi-val">${s.workingSets}</div>
+          <div class="dm-kpi-sub">${s.exerciseCount} ex</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Volume</div>
+          <div class="dm-kpi-val">${Math.round(s.volume).toLocaleString()}</div>
+          <div class="dm-kpi-sub">${u}</div>
         </div>
       </div>
+
+      ${ui.editingSummaryDur ? `
+        <div class="detail-section">
+          <div class="detail-section-title">Adjust Duration (Minutes)</div>
+          <div class="row">
+            <input id="summary-dur-mins" type="number" inputmode="numeric" min="0" max="600" value="${durMins}">
+            <button type="button" class="primary sm fixed" data-action="summary-save-dur">Save</button>
+          </div>
+        </div>
+      ` : ''}
+
+      ${s.prevSession ? `
+        <div class="detail-section">
+          <div class="detail-section-title">vs. Last ${esc(s.splitName || 'Session')} (${esc(s.prevSession.date)})</div>
+          <div class="dm-kpi-grid cols-2">
+            <div class="dm-kpi" style="background:var(--surface)">
+              <div class="dm-kpi-label">Volume Delta</div>
+              <div class="dm-kpi-val" style="font-size:16px;color:${volDelta > 0 ? 'var(--success)' : volDelta < 0 ? 'var(--danger)' : 'var(--text)'}">${volDelta >= 0 ? '+' : ''}${Math.round(volDelta)} ${u}</div>
+              ${volPct != null ? `<div class="dm-kpi-sub">${volPct >= 0 ? '+' : ''}${volPct}%</div>` : ''}
+            </div>
+            <div class="dm-kpi" style="background:var(--surface)">
+              <div class="dm-kpi-label">Sets Delta</div>
+              <div class="dm-kpi-val" style="font-size:16px;color:${setsDelta > 0 ? 'var(--success)' : setsDelta < 0 ? 'var(--danger)' : 'var(--text)'}">${setsDelta >= 0 ? '+' : ''}${setsDelta} sets</div>
+              <div class="dm-kpi-sub">Prev: ${s.prevSession.workingSets} sets</div>
+            </div>
+          </div>
+        </div>
+      ` : ''}
+
+      ${s.prs.length ? `
+        <div class="pr-hero-banner">
+          <div class="detail-section-title" style="color:var(--accent);opacity:0.95;margin-bottom:6px">🏆 New PRs Achieved (${s.prs.length})</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px">
+            ${s.prs.map((ex) => `<span class="dm-status-badge is-trained" style="text-transform:capitalize">${esc(toTitleCase(ex))}</span>`).join('')}
+          </div>
+        </div>
+      ` : `<div class="detail-section muted">Solid session logged — keep stacking progressive overload!</div>`}
+
+      <button type="button" class="primary" data-action="close-modal" style="width:100%">Done</button>
     `;
+    return renderDetailModalShell('Workout Complete', `${esc(s.date)}${s.splitName ? ` · ${esc(s.splitName)}` : ''}`, body);
   }
 
   if (ui.modal === 'split') {
@@ -2574,6 +2943,1221 @@ function viewModal() {
       </div>
     `;
   }
+  if (ui.modal === 'detail' && ui.detail) {
+    return renderActiveDetailModal();
+  }
+  return '';
+}
+
+// --- Reusable DetailModal & 6 Drill-Down Views ---
+function renderDetailModalShell(title, subtitle, bodyHtml) {
+  return `
+    <div class="modal-backdrop is-detail" data-sheet-backdrop="1">
+      <div class="detail-modal" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        <div class="detail-drag-zone" data-detail-drag="1">
+          <div class="sheet-grabber"></div>
+          <div class="detail-header">
+            <div class="detail-header-text">
+              <div class="detail-title">${esc(title)}</div>
+              ${subtitle ? `<div class="detail-subtitle">${subtitle}</div>` : ''}
+            </div>
+            <button type="button" class="detail-close-btn" data-action="close-modal" aria-label="Close modal">×</button>
+          </div>
+        </div>
+        <div class="detail-body">${bodyHtml}</div>
+      </div>
+    </div>
+  `;
+}
+
+function buildWorkoutsListHtml(sessions, splitFilter, searchQ) {
+  const q = (searchQ || '').trim().toLowerCase();
+  const filtered = sessions.filter((s) => {
+    if (splitFilter && splitFilter !== 'ALL' && s.split !== splitFilter) return false;
+    if (q && !s.exercises.some((ex) => ex.toLowerCase().includes(q)) && !s.split.toLowerCase().includes(q) && !s.date.includes(q)) return false;
+    return true;
+  });
+  if (!filtered.length) {
+    return '<div class="muted" style="text-align:center;padding:18px 0">No matching workouts found.</div>';
+  }
+  const u = unitLabel();
+  return filtered.map((s) => `
+    <button type="button" class="dm-list-row" data-action="dm-jump-date" data-date="${esc(s.date)}">
+      <div class="dm-row-main">
+        <div class="dm-row-title">${esc(s.split)} <span class="muted num" style="font-size:12px;font-weight:500">· ${esc(s.date)}</span></div>
+        <div class="dm-row-meta">${s.exerciseCount} ex · ${s.workingSets} sets · ${s.volume.toLocaleString()} ${u}${s.durationSec ? ` · ${formatDur(s.durationSec)}` : ''}</div>
+      </div>
+      <span class="drill-hint" aria-hidden="true">›</span>
+    </button>
+  `).join('');
+}
+
+function renderExpandedChartSection(d, groupData, activeMode, timeframe, hiddenSet, activeTip) {
+  const u = unitLabel();
+  const visibleSeries = groupData.series.filter((s) => !hiddenSet.has(s.ex));
+  const dates = [...new Set(visibleSeries.flatMap((s) => s.pts.map((p) => p.date)))].sort();
+  const W = 340, H = 220, padL = 46, padR = 16, padT = 18, padB = 30;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  if (!visibleSeries.length || !dates.length) {
+    return {
+      svg: '<div class="muted" style="text-align:center;padding:34px 0">No working sets in this timeframe yet.</div>',
+      tip: '',
+      stats: { best: '—', bestDate: '—', latest: '—', trend: '—', trendCls: '' },
+      rows: [],
+      ptsCache: []
+    };
+  }
+
+  const allVals = visibleSeries.flatMap((s) => s.pts.map((p) => p.val));
+  let minV = Math.min(...allVals);
+  let maxV = Math.max(...allVals);
+  if (activeMode === 'pct') {
+    minV = Math.min(0, minV);
+    maxV = Math.max(0, maxV);
+  }
+  if (minV === maxV) {
+    const pad = activeMode === 'pct' ? 10 : activeMode === 'vol' ? 50 : 5;
+    minV = activeMode === 'pct' ? minV - pad : Math.max(0, minV - pad);
+    maxV = maxV + pad;
+  } else {
+    const m = (maxV - minV) * 0.14;
+    minV = activeMode === 'pct' ? minV - m : Math.max(0, minV - m);
+    maxV = maxV + m;
+  }
+  const span = maxV - minV || 1;
+  const X = (dt) => (dates.length === 1 ? padL + plotW / 2 : padL + (dates.indexOf(dt) * plotW) / (dates.length - 1));
+  const Y = (v) => padT + plotH - ((v - minV) / span) * plotH;
+  const fmtVal = (v) => {
+    const n = Math.round(v * 10) / 10;
+    return activeMode === 'pct' ? `${n > 0 ? '+' : ''}${n}%` : `${n} ${u}`;
+  };
+  const fmtTick = (v) => {
+    const n = Math.round(v * 10) / 10;
+    return activeMode === 'pct' ? `${n > 0 ? '+' : ''}${n}%` : `${n}`;
+  };
+
+  // Pick tooltip point
+  let tipPt = null;
+  if (activeTip) {
+    const sMatch = visibleSeries.find((s) => s.ex === activeTip.ex);
+    const pMatch = sMatch?.pts.find((p) => p.date === activeTip.date);
+    if (sMatch && pMatch) tipPt = { ...pMatch, ex: sMatch.ex, color: sMatch.color };
+  }
+  if (!tipPt) {
+    // Default to latest point across visible series
+    let latestPt = null;
+    visibleSeries.forEach((s) => {
+      const p = s.pts[s.pts.length - 1];
+      if (p && (!latestPt || p.date >= latestPt.date)) latestPt = { ...p, ex: s.ex, color: s.color };
+    });
+    tipPt = latestPt;
+  }
+
+  const yTicks = [minV, (minV + maxV) / 2, maxV];
+  const zeroY = activeMode === 'pct' && minV <= 0 && maxV >= 0 ? Y(0) : null;
+  const xLabelIdx = dates.length <= 4 ? dates.map((_, i) => i) : [0, Math.floor((dates.length - 1) / 2), dates.length - 1];
+
+  const svg = `
+    <svg viewBox="0 0 ${W} ${H}" class="dm-chart-svg" id="dm-expanded-svg">
+      ${yTicks.map((v) => {
+        const y = Y(v);
+        return `
+          <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3"/>
+          <text x="${padL - 6}" y="${y + 3}" text-anchor="end" style="font-size:10px">${fmtTick(v)}</text>
+        `;
+      }).join('')}
+      ${zeroY != null ? `<line x1="${padL}" y1="${zeroY}" x2="${W - padR}" y2="${zeroY}" stroke="var(--border-strong)" stroke-width="1"/>` : ''}
+      ${tipPt ? `<line x1="${X(tipPt.date)}" y1="${padT}" x2="${X(tipPt.date)}" y2="${padT + plotH}" stroke="${tipPt.color}" stroke-opacity="0.35" stroke-dasharray="3 3"/>` : ''}
+      ${visibleSeries.map((s) => {
+        const linePts = s.pts.map((p) => `${X(p.date)},${Y(p.val)}`).join(' ');
+        return `
+          <g>
+            ${s.pts.length > 1 ? `<polyline fill="none" stroke="${s.color}" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" points="${linePts}"/>` : ''}
+            ${s.pts.map((p) => {
+              const cx = X(p.date);
+              const cy = Y(p.val);
+              const isSel = tipPt && tipPt.ex === s.ex && tipPt.date === p.date;
+              return `
+                ${isSel ? `<circle cx="${cx}" cy="${cy}" r="9" fill="${s.color}" opacity="0.2"/><circle cx="${cx}" cy="${cy}" r="6" fill="${s.color}" stroke="var(--surface)" stroke-width="2"/>` : `<circle cx="${cx}" cy="${cy}" r="4.2" fill="${s.color}" stroke="var(--surface)" stroke-width="1.5"/>`}
+                <circle cx="${cx}" cy="${cy}" r="14" fill="transparent" class="chart-dot-hit" data-action="dm-chart-dot" data-ex="${esc(s.ex)}" data-date="${esc(p.date)}"/>
+              `;
+            }).join('')}
+          </g>
+        `;
+      }).join('')}
+      ${xLabelIdx.map((idx, pos) => {
+        const anchor = xLabelIdx.length === 1 ? 'middle' : pos === 0 ? 'start' : pos === xLabelIdx.length - 1 ? 'end' : 'middle';
+        return `<text x="${X(dates[idx])}" y="${H - 8}" text-anchor="${anchor}" style="font-size:10px">${dates[idx].slice(5)}</text>`;
+      }).join('')}
+    </svg>
+  `;
+
+  const tip = tipPt ? `
+    <div class="chart-tooltip" id="dm-chart-tip" style="margin-bottom:8px">
+      <div class="row" style="margin-bottom:2px">
+        <span style="display:flex;align-items:center;gap:6px;min-width:0">
+          <span class="legend-dot" style="background:${tipPt.color}"></span>
+          <b style="text-transform:capitalize;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(tipPt.ex)}</b>
+        </span>
+        <span class="num muted fixed" style="font-size:11px">${esc(tipPt.date)}</span>
+      </div>
+      <div class="num muted" style="font-size:12px">
+        <b style="color:var(--text)">${fmtVal(tipPt.val)}</b> · Best Set: <b>${tipPt.topWDisp} ${u} × ${tipPt.topReps}</b>
+      </div>
+    </div>
+  ` : '';
+
+  // Quick stats across visible points
+  const allPts = visibleSeries.flatMap((s) => s.pts.map((p) => ({ ...p, ex: s.ex }))).sort((a, b) => (a.date < b.date ? -1 : 1));
+  let bestPt = allPts[0];
+  allPts.forEach((p) => { if (p.val > bestPt.val) bestPt = p; });
+  const latestPt = allPts[allPts.length - 1];
+  const firstPt = allPts[0];
+  const delta = latestPt.val - firstPt.val;
+  const trendText = allPts.length < 2
+    ? '—'
+    : activeMode === 'pct'
+      ? `${delta >= 0 ? '+' : ''}${Math.round(delta * 10) / 10}%`
+      : `${delta >= 0 ? '+' : ''}${Math.round(delta * 10) / 10} ${u}`;
+  const trendCls = allPts.length < 2 ? '' : delta > 0 ? 'is-up' : delta < 0 ? 'is-down' : '';
+
+  // Session rows sorted newest first
+  const rows = [...allPts].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  return {
+    svg,
+    tip,
+    stats: {
+      best: fmtVal(bestPt.val),
+      bestDate: bestPt.date,
+      latest: fmtVal(latestPt.val),
+      trend: trendText,
+      trendCls
+    },
+    rows,
+    ptsCache: visibleSeries.flatMap((s) => s.pts.map((p) => ({
+      ex: s.ex,
+      date: p.date,
+      x: X(p.date),
+      y: Y(p.val),
+      color: s.color,
+      val: p.val,
+      topWDisp: p.topWDisp,
+      topReps: p.topReps
+    })))
+  };
+}
+
+function renderActiveDetailModal() {
+  const d = ui.detail;
+  if (!d) return '';
+  const u = unitLabel();
+
+  // A) WEEK STREAK CARD
+  if (d.type === 'streak') {
+    const goal = detailPrefs.weeklyGoal;
+    const st = computeStreakStats(goal);
+    const todayStr = today();
+    const curWk = weekStart(todayStr);
+    const dayTags = state.dayTags || {};
+    const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const weekRows = names.map((nm, idx) => {
+      const ds = shiftDays(curWk, idx);
+      const dayLogs = (state.logs || []).filter((l) => l.d === ds && l.sets && l.sets.length);
+      const tag = dayTags[ds] || '';
+      const trained = dayLogs.length > 0;
+      const splitName = trained ? inferSessionSplit(dayLogs) : '';
+      let badgeCls = '';
+      let badgeText = ds > todayStr ? 'Upcoming' : ds === todayStr ? 'Today' : 'Rest';
+      if (trained) {
+        badgeCls = 'is-trained';
+        badgeText = `${splitName} · ${dayLogs.length} ex`;
+      } else if (tag === 'deload') {
+        badgeCls = 'is-deload';
+        badgeText = 'Deload';
+      } else if (tag === 'rest') {
+        badgeCls = 'is-rest';
+        badgeText = 'Rest Day';
+      }
+      const rowInner = `
+        <div class="dm-row-main">
+          <div class="dm-row-title">${nm} <span class="muted num" style="font-size:12px;font-weight:500">· ${ds.slice(5)}</span></div>
+        </div>
+        <span class="dm-status-badge ${badgeCls}">${esc(badgeText)}</span>
+      `;
+      return trained
+        ? `<button type="button" class="dm-list-row" data-action="dm-jump-date" data-date="${ds}">${rowInner}</button>`
+        : `<div class="dm-list-row">${rowInner}</div>`;
+    }).join('');
+
+    const body = `
+      <div class="dm-kpi-grid">
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Current</div>
+          <div class="dm-kpi-val is-accent">${st.current}w</div>
+          <div class="dm-kpi-sub">streak</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Longest</div>
+          <div class="dm-kpi-val">${st.longest}w</div>
+          <div class="dm-kpi-sub">all-time</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Rate</div>
+          <div class="dm-kpi-val">${st.completionPct}%</div>
+          <div class="dm-kpi-sub">weekly</div>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Weekly Goal (Sessions / Week)</div>
+        <div class="dm-goal-grid">
+          ${[1, 2, 3, 4, 5, 6, 7].map((n) => `
+            <button type="button" class="dm-goal-btn ${goal === n ? 'active' : ''}" data-action="dm-set-goal" data-goal="${n}">${n}</button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">This Week (Mon–Sun)</div>
+        ${weekRows}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Recent 12 Weeks</div>
+        <div class="dm-streak-strip">
+          ${st.history12.map((w) => `
+            <div class="dm-week-cell ${w.met ? 'is-met' : ''}" title="Week of ${w.weekStart}">
+              <div class="wk-ratio">${w.count}/${w.goal}</div>
+              <div class="wk-lbl">${w.isCurrent ? 'Now' : w.label}</div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+    return renderDetailModalShell('Streak & Consistency', `Goal: ${goal} session${goal === 1 ? '' : 's'} / week`, body);
+  }
+
+  // B) TOTAL WORKOUTS CARD
+  if (d.type === 'workouts') {
+    const sessions = getAllSessionsMeta();
+    const totalWorkouts = sessions.length;
+    const totalWorkingSets = sessions.reduce((a, s) => a + s.workingSets, 0);
+    const totalVol = sessions.reduce((a, s) => a + s.volume, 0);
+    const avgSets = totalWorkouts ? Math.round((totalWorkingSets / totalWorkouts) * 10) / 10 : 0;
+    const timed = sessions.filter((s) => s.durationSec > 0);
+    const avgDur = timed.length ? formatDur(Math.round(timed.reduce((a, s) => a + s.durationSec, 0) / timed.length)) : '—';
+
+    const muscleTotals = {};
+    const splitTotals = {};
+    sessions.forEach((s) => {
+      splitTotals[s.split] = (splitTotals[s.split] || 0) + 1;
+      Object.entries(s.muscles).forEach(([m, c]) => { muscleTotals[m] = (muscleTotals[m] || 0) + c; });
+    });
+    const topMuscle = Object.entries(muscleTotals).sort((a, b) => b[1] - a[1])[0]?.[0] || '—';
+    const topSplit = Object.entries(splitTotals).sort((a, b) => b[1] - a[1])[0]?.[0] || '—';
+
+    const splitOptions = ['ALL', ...new Set(sessions.map((s) => s.split))];
+    const curSplit = d.splitFilter || 'ALL';
+    const curQ = d.search || '';
+
+    const body = `
+      <div class="dm-kpi-grid cols-2">
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Total Workouts</div>
+          <div class="dm-kpi-val is-accent">${totalWorkouts}</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Working Sets</div>
+          <div class="dm-kpi-val">${totalWorkingSets}</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Lifetime Volume</div>
+          <div class="dm-kpi-val">${totalVol.toLocaleString()}</div>
+          <div class="dm-kpi-sub">${u} lifted</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Avg Sets / Session</div>
+          <div class="dm-kpi-val">${avgSets}</div>
+          <div class="dm-kpi-sub">Avg dur: ${avgDur}</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Top Muscle</div>
+          <div class="dm-kpi-val" style="font-size:16px">${esc(topMuscle)}</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Top Split</div>
+          <div class="dm-kpi-val" style="font-size:16px">${esc(topSplit)}</div>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">All-Time Sessions</div>
+        <div class="dm-pill-row" style="margin-bottom:8px">
+          ${splitOptions.map((sp) => `
+            <button type="button" class="dm-pill ${curSplit === sp ? 'active' : ''}" data-action="dm-workout-split" data-split="${esc(sp)}">${esc(sp === 'ALL' ? 'All' : sp)}</button>
+          `).join('')}
+        </div>
+        <input id="dm-workouts-search" type="search" placeholder="Search by exercise name..." value="${esc(curQ)}" style="margin-bottom:8px">
+        <div id="dm-workouts-list">${buildWorkoutsListHtml(sessions, curSplit, curQ)}</div>
+      </div>
+    `;
+    return renderDetailModalShell('All-Time Overview', `${totalWorkouts} workout${totalWorkouts === 1 ? '' : 's'} logged`, body);
+  }
+
+  // C) THIS MONTH CARD
+  if (d.type === 'month') {
+    const ym = d.month || ui.calMonth || today().slice(0, 7);
+    const prevYm = shiftMonthStr(ym, -1);
+    const [yr, mo] = ym.split('-').map(Number);
+    const moLabel = new Date(yr, mo - 1, 1).toLocaleString('en', { month: 'long', year: 'numeric' });
+    const allSessions = getAllSessionsMeta();
+    const curSessions = allSessions.filter((s) => s.date.startsWith(ym));
+    const prevSessions = allSessions.filter((s) => s.date.startsWith(prevYm));
+
+    const curW = curSessions.length;
+    const prevW = prevSessions.length;
+    const wDelta = curW - prevW;
+    const wDeltaHtml = prevW === 0 && curW === 0
+      ? '<span class="dm-delta">—</span>'
+      : `<span class="dm-delta ${wDelta > 0 ? 'is-up' : wDelta < 0 ? 'is-down' : ''}">${wDelta >= 0 ? '+' : ''}${wDelta} vs last mo</span>`;
+
+    const curVol = curSessions.reduce((a, s) => a + s.volume, 0);
+    const prevVol = prevSessions.reduce((a, s) => a + s.volume, 0);
+    let volDeltaHtml = '<span class="dm-delta">—</span>';
+    if (prevVol > 0) {
+      const pct = Math.round(((curVol - prevVol) / prevVol) * 100);
+      volDeltaHtml = `<span class="dm-delta ${pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : ''}">${pct >= 0 ? '+' : ''}${pct}% vs last mo</span>`;
+    } else if (curVol > 0) {
+      volDeltaHtml = '<span class="dm-delta is-up">New vs last mo</span>';
+    }
+
+    const curSets = curSessions.reduce((a, s) => a + s.workingSets, 0);
+    const curPRs = getMonthPRCount(ym);
+
+    const mCounts = {};
+    curSessions.forEach((s) => {
+      Object.entries(s.muscles).forEach(([m, c]) => { mCounts[m] = (mCounts[m] || 0) + c; });
+    });
+    const ranked = Object.entries(mCounts).sort((a, b) => b[1] - a[1]);
+
+    const body = `
+      <div class="row" style="margin-bottom:2px">
+        <button type="button" class="ghost sm fixed" data-action="dm-month-shift" data-delta="-1" aria-label="Previous month">←</button>
+        <div style="text-align:center;font-weight:800;font-size:15px">${esc(moLabel)}</div>
+        <button type="button" class="ghost sm fixed" data-action="dm-month-shift" data-delta="1" aria-label="Next month">→</button>
+      </div>
+
+      <div class="dm-kpi-grid cols-2">
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Workouts</div>
+          <div class="dm-kpi-val is-accent">${curW}</div>
+          ${wDeltaHtml}
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Monthly Volume</div>
+          <div class="dm-kpi-val">${curVol.toLocaleString()}</div>
+          <div class="dm-kpi-sub">${u}</div>
+          ${volDeltaHtml}
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Working Sets</div>
+          <div class="dm-kpi-val">${curSets}</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">PRs Set</div>
+          <div class="dm-kpi-val is-accent">${curPRs}</div>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Muscle Distribution</div>
+        ${ranked.length ? ranked.map(([m, c]) => {
+          const share = curSets > 0 ? Math.round((c / curSets) * 100) : 0;
+          return `
+            <div class="dm-dist-row">
+              <div class="dm-dist-top">
+                <span style="font-weight:600">${esc(m)}</span>
+                <span class="muted num">${c} sets (${share}%)</span>
+              </div>
+              <div class="dm-track"><div class="dm-track-fill" style="width:${share}%"></div></div>
+            </div>
+          `;
+        }).join('') : '<div class="muted">No working sets logged this month.</div>'}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Sessions Logged (${curW})</div>
+        ${curSessions.length ? curSessions.map((s) => `
+          <button type="button" class="dm-list-row" data-action="dm-jump-date" data-date="${esc(s.date)}">
+            <div class="dm-row-main">
+              <div class="dm-row-title">${esc(s.split)} <span class="muted num" style="font-size:12px;font-weight:500">· ${esc(s.date)}</span></div>
+              <div class="dm-row-meta">${s.exerciseCount} ex · ${s.workingSets} sets · ${s.volume.toLocaleString()} ${u}</div>
+            </div>
+            <span class="drill-hint" aria-hidden="true">›</span>
+          </button>
+        `).join('') : '<div class="muted">No workouts logged in this month yet.</div>'}
+      </div>
+    `;
+    return renderDetailModalShell('Monthly Summary', esc(moLabel), body);
+  }
+
+  // D) CALENDAR MONTH & YEAR JUMP PICKER
+  if (d.type === 'cal-jump') {
+    const year = Number(d.year) || Number(ui.calMonth.slice(0, 4));
+    const realMonth = today().slice(0, 7);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const uniqueDates = [...new Set((state.logs || []).filter((l) => l.sets && l.sets.length).map((l) => l.d))];
+    const countByYm = {};
+    uniqueDates.forEach((ds) => {
+      const ym = ds.slice(0, 7);
+      countByYm[ym] = (countByYm[ym] || 0) + 1;
+    });
+
+    const body = `
+      <div class="row" style="margin-bottom:4px">
+        <button type="button" class="ghost sm fixed" data-action="dm-jump-year" data-delta="-1" aria-label="Previous year">←</button>
+        <div class="num" style="text-align:center;font-weight:800;font-size:20px;letter-spacing:-0.02em">${year}</div>
+        <button type="button" class="ghost sm fixed" data-action="dm-jump-year" data-delta="1" aria-label="Next year">→</button>
+      </div>
+      <div class="dm-month-grid">
+        ${months.map((lbl, idx) => {
+          const ym = `${year}-${String(idx + 1).padStart(2, '0')}`;
+          const cnt = countByYm[ym] || 0;
+          const isSel = ui.calMonth === ym;
+          const isCur = realMonth === ym;
+          return `
+            <button type="button" class="dm-month-cell ${isSel ? 'active' : ''} ${isCur ? 'is-current' : ''}" data-action="dm-pick-month" data-ym="${ym}">
+              <span class="mo-name">${lbl}</span>
+              <span class="mo-cnt">${cnt ? `${cnt} log${cnt === 1 ? '' : 's'}` : ''}</span>
+            </button>
+          `;
+        }).join('')}
+      </div>
+      <button type="button" class="tonal" data-action="dm-jump-today" style="width:100%;margin-top:4px">Jump to Today</button>
+    `;
+    return renderDetailModalShell('Jump to Month', `Currently viewing ${ui.calMonth}`, body);
+  }
+
+  // E) EXPANDED MUSCLE ANALYTICS
+  if (d.type === 'muscle-chart') {
+    const grp = CHART_MUSCLE_GROUPS.find((g) => g.name === d.group);
+    if (!grp) return '';
+    const mode = d.mode || ui.chartMode || '1rm';
+    const tf = d.timeframe || 'ALL';
+    const fullData = buildMuscleGroupData(grp, mode) || { name: grp.name, series: [] };
+
+    // Filter series by timeframe
+    const cutoff = (() => {
+      if (tf === 'ALL') return '';
+      const days = tf === '1M' ? 30 : tf === '3M' ? 90 : tf === '6M' ? 180 : 365;
+      return shiftDays(today(), -days);
+    })();
+    const filteredSeries = fullData.series.map((s) => ({
+      ...s,
+      pts: cutoff ? s.pts.filter((p) => p.date >= cutoff) : s.pts
+    })).filter((s) => s.pts.length > 0);
+
+    const hiddenSet = new Set(d.hiddenEx || []);
+    const chartData = renderExpandedChartSection(d, { name: grp.name, series: filteredSeries }, mode, tf, hiddenSet, d.tip || null);
+    window.__dmChartPts = chartData.ptsCache;
+
+    const body = `
+      <div class="dm-pill-row">
+        ${[['1rm', `Est. 1RM`], ['top', 'Top Set'], ['vol', 'Volume'], ['pct', '% Gain']].map(([k, lbl]) => `
+          <button type="button" class="dm-pill ${mode === k ? 'active' : ''}" data-action="dm-chart-mode" data-mode="${k}">${lbl}</button>
+        `).join('')}
+      </div>
+      <div class="dm-pill-row">
+        ${[['1M', '1M'], ['3M', '3M'], ['6M', '6M'], ['1Y', '1Y'], ['ALL', 'All']].map(([k, lbl]) => `
+          <button type="button" class="dm-pill ${tf === k ? 'active' : ''}" data-action="dm-chart-tf" data-tf="${k}">${lbl}</button>
+        `).join('')}
+      </div>
+
+      ${filteredSeries.length ? `
+        <div class="dm-pill-row wrap">
+          ${hiddenSet.size > 0 ? `<button type="button" class="dm-pill" data-action="dm-chart-show-all">All</button>` : ''}
+          ${filteredSeries.map((s) => {
+            const isHidden = hiddenSet.has(s.ex);
+            return `
+              <button type="button" class="legend-pill ${isHidden ? 'is-hidden' : ''}" data-action="dm-chart-toggle-ex" data-ex="${esc(s.ex)}">
+                <span class="legend-dot" style="background:${s.color}"></span>
+                <span style="text-transform:capitalize">${esc(toTitleCase(s.ex))}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      ` : ''}
+
+      <div class="detail-section">
+        ${chartData.tip}
+        <div class="dm-chart-wrap" id="dm-chart-scrub">${chartData.svg}</div>
+      </div>
+
+      <div class="dm-kpi-grid">
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Best (PR)</div>
+          <div class="dm-kpi-val is-accent" style="font-size:15px">${esc(chartData.stats.best)}</div>
+          <div class="dm-kpi-sub">${esc(chartData.stats.bestDate)}</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Latest</div>
+          <div class="dm-kpi-val" style="font-size:15px">${esc(chartData.stats.latest)}</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Trend</div>
+          <div class="dm-kpi-val" style="font-size:15px;color:${chartData.stats.trendCls === 'is-up' ? 'var(--success)' : chartData.stats.trendCls === 'is-down' ? 'var(--danger)' : 'var(--text)'}">${esc(chartData.stats.trend)}</div>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Session History (${chartData.rows.length})</div>
+        ${chartData.rows.length ? `
+          <div class="dm-session-table">
+            <div class="dm-table-head">
+              <span>Date</span><span>Exercise</span><span>Top Set</span><span style="text-align:right">e1RM / Vol</span>
+            </div>
+            ${chartData.rows.slice(0, 40).map((r) => `
+              <div class="dm-table-row">
+                <span class="muted num">${esc(r.date.slice(2))}</span>
+                <span class="dm-table-ex">${esc(toTitleCase(r.ex))}</span>
+                <span class="num">${r.topWDisp}×${r.topReps}</span>
+                <span class="num" style="text-align:right;line-height:1.2"><b>${r.max1RM}</b><div class="muted" style="font-size:9.5px">${Math.round(r.maxVol)} vol</div></span>
+              </div>
+            `).join('')}
+          </div>
+        ` : '<div class="muted">No entries in this timeframe.</div>'}
+      </div>
+    `;
+    return renderDetailModalShell(grp.name, `${fullData.series.length} exercise${fullData.series.length === 1 ? '' : 's'} tracked`, body);
+  }
+
+  // F) WEEKLY MUSCLE VOLUME BREAKDOWN
+  if (d.type === 'muscle-volume') {
+    const muscle = d.muscle;
+    const wkStart = ui.muscleWeek;
+    const wkEnd = shiftDays(wkStart, 6);
+    const tgt = getMuscleTarget(muscle);
+
+    // Gather this week's contributions by exercise
+    const byEx = {};
+    let totalWorking = 0;
+    let lastTrained = '';
+    (state.logs || []).forEach((l) => {
+      if (getMuscle(l.ex) !== muscle) return;
+      const working = (l.sets || []).filter((s) => !isWarmupSet(s));
+      if (working.length && l.d > lastTrained) lastTrained = l.d;
+      if (l.d < wkStart || l.d > wkEnd) return;
+      if (!byEx[l.ex]) byEx[l.ex] = { ex: l.ex, working: 0, warmups: 0, vol: 0, bestSet: null, dates: new Set() };
+      const rec = byEx[l.ex];
+      rec.dates.add(l.d);
+      (l.sets || []).forEach((s) => {
+        if (isWarmupSet(s)) {
+          rec.warmups += 1;
+          return;
+        }
+        rec.working += 1;
+        totalWorking += 1;
+        const wD = toDisplayWeight(s.w || 0);
+        const r = Number(s.r) || 0;
+        rec.vol += wD * r;
+        const score = calc1RM(wD, r);
+        if (!rec.bestSet || score > rec.bestSet.score) {
+          rec.bestSet = { wD, r, score, label: formatSetShort(s, getExKind(l.ex)) };
+        }
+      });
+    });
+
+    const pct = Math.min(100, (totalWorking / Math.max(1, tgt.max)) * 100);
+    const statusCls = totalWorking < tgt.min ? 'is-below' : totalWorking <= tgt.max ? 'is-optimal' : 'is-high';
+    const statusText = totalWorking < tgt.min ? 'Below Target' : totalWorking <= tgt.max ? 'Optimal Zone' : 'High Volume';
+
+    // 4-week mini bar chart ending at selected week
+    const weeks4 = [];
+    let maxBar = Math.max(tgt.max, 10);
+    for (let i = 3; i >= 0; i--) {
+      const ws = shiftDays(wkStart, -7 * i);
+      const we = shiftDays(ws, 6);
+      let cnt = 0;
+      (state.logs || []).forEach((l) => {
+        if (l.d < ws || l.d > we || getMuscle(l.ex) !== muscle) return;
+        cnt += (l.sets || []).filter((s) => !isWarmupSet(s)).length;
+      });
+      if (cnt > maxBar) maxBar = cnt;
+      weeks4.push({ label: i === 0 ? 'Selected' : ws.slice(5), cnt, isSel: i === 0 });
+    }
+
+    const exList = Object.values(byEx).sort((a, b) => b.working - a.working);
+    const editingTgt = Boolean(d.editingTarget);
+
+    const body = `
+      <div class="detail-section">
+        <div class="row" style="margin-bottom:8px">
+          <span class="dm-status-badge ${statusCls}">${statusText}</span>
+          <button type="button" class="ghost xs fixed" data-action="dm-toggle-edit-target">${editingTgt ? 'Done' : 'Edit Target'}</button>
+        </div>
+        <div class="row" style="align-items:baseline;margin-bottom:6px">
+          <span class="num" style="font-size:28px;font-weight:800;letter-spacing:-0.03em">${totalWorking} <span class="muted" style="font-size:13px;font-weight:600">working sets</span></span>
+          <span class="num muted fixed" style="font-size:12px">Goal ${tgt.min}–${tgt.max}</span>
+        </div>
+        <div class="dm-track" style="height:9px">
+          <div class="dm-track-fill ${statusCls}" style="width:${pct}%"></div>
+        </div>
+        ${editingTgt ? `
+          <div class="dm-stepper-grid">
+            <div>
+              <div class="dm-kpi-label" style="margin-bottom:4px">Min Sets</div>
+              <div class="dm-stepper">
+                <button type="button" class="ghost" data-action="dm-step-target" data-bound="min" data-delta="-1">−</button>
+                <span>${tgt.min}</span>
+                <button type="button" class="ghost" data-action="dm-step-target" data-bound="min" data-delta="1">+</button>
+              </div>
+            </div>
+            <div>
+              <div class="dm-kpi-label" style="margin-bottom:4px">Max Sets</div>
+              <div class="dm-stepper">
+                <button type="button" class="ghost" data-action="dm-step-target" data-bound="max" data-delta="-1">−</button>
+                <span>${tgt.max}</span>
+                <button type="button" class="ghost" data-action="dm-step-target" data-bound="max" data-delta="1">+</button>
+              </div>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Exercise Contribution</div>
+        ${exList.length ? exList.map((e) => `
+          <div class="dm-list-row">
+            <div class="dm-row-main">
+              <div class="dm-row-title">${esc(toTitleCase(e.ex))}</div>
+              <div class="dm-row-meta">${e.bestSet ? `Best: ${esc(e.bestSet.label)}` : '—'} · Vol: ${Math.round(e.vol).toLocaleString()} ${u} · ${[...e.dates].sort().map((x) => x.slice(5)).join(', ')}</div>
+            </div>
+            <div style="text-align:right;flex:none">
+              <div class="num" style="font-weight:800;font-size:13px">${e.working} sets</div>
+              ${e.warmups ? `<div class="muted num" style="font-size:10.5px">+${e.warmups} warmup</div>` : ''}
+            </div>
+          </div>
+        `).join('') : `
+          <div class="muted" style="text-align:center;padding:12px 0">
+            No working sets logged for <b>${esc(muscle)}</b> this week.
+            ${lastTrained ? `<div style="margin-top:6px;font-size:12px">Last trained: <b class="num">${esc(lastTrained)}</b></div>` : ''}
+          </div>
+        `}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">4-Week Volume Trend</div>
+        <div class="dm-bars-4w">
+          ${weeks4.map((w) => {
+            const hPct = Math.max(w.cnt > 0 ? 8 : 0, Math.round((w.cnt / maxBar) * 100));
+            return `
+              <div class="dm-bar-col ${w.isSel ? 'is-sel' : ''}">
+                <span class="dm-bar-val">${w.cnt}</span>
+                <div class="dm-bar-track"><div class="dm-bar-fill" style="height:${hPct}%"></div></div>
+                <span class="dm-bar-lbl">${esc(w.label)}</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+    return renderDetailModalShell(muscle, `${wkStart} – ${wkEnd} · ${totalWorking} working sets`, body);
+  }
+
+  // G) PR DEEP-DIVE & STRENGTH CALCULATOR
+  if (d.type === 'pr-deep') {
+    const ex = d.ex;
+    const kind = getExKind(ex);
+    const muscle = getMuscle(ex) || 'Custom';
+    const exLogs = [...(state.logs || [])]
+      .filter((l) => l.ex === ex && l.sets && l.sets.length)
+      .sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : 0));
+
+    let best1RM = 0;
+    let bestSet = null;
+    let bestDate = '';
+    const timeline = [];
+    let runningBest = 0;
+
+    exLogs.forEach((l) => {
+      let dayBest = 0;
+      let daySet = null;
+      l.sets.forEach((s) => {
+        if (isWarmupSet(s)) return;
+        const val = kind === 'timed' ? (Number(s.sec ?? s.r) || 0) : calc1RM(Number(s.w) || 0, Number(s.r) || 0);
+        if (val > dayBest) { dayBest = val; daySet = s; }
+      });
+      if (dayBest > runningBest && daySet) {
+        const delta = runningBest > 0 ? dayBest - runningBest : 0;
+        runningBest = dayBest;
+        best1RM = dayBest;
+        bestSet = daySet;
+        bestDate = l.d;
+        timeline.push({ date: l.d, val: dayBest, delta, set: daySet });
+      }
+    });
+
+    const bestDisp = kind === 'timed' ? `${best1RM}s` : `${Math.round(toDisplayWeight(best1RM) * 10) / 10} ${u}`;
+    const stepUnit = state.unit === 'lbs' ? 10 : 5;
+    const curDispVal = toDisplayWeight(best1RM);
+    const nextMilestone = curDispVal > 0 ? Math.ceil((curDispVal + 0.01) / stepUnit) * stepUnit : stepUnit;
+    const prevMilestone = Math.max(0, nextMilestone - stepUnit);
+    const away = Math.max(0, Math.round((nextMilestone - curDispVal) * 10) / 10);
+    const msPct = kind === 'timed' ? 0 : Math.min(100, Math.round(((curDispVal - prevMilestone) / stepUnit) * 100));
+
+    const repMaxes = kind === 'timed' ? [] : [1, 3, 5, 8, 10, 12].map((r) => {
+      const estKg = r === 1 ? best1RM : best1RM / (1 + r / 30);
+      return { r, w: Math.round(toDisplayWeight(estKg) * 10) / 10 };
+    });
+
+    const body = `
+      <div class="pr-hero-banner">
+        <div class="row" style="align-items:center">
+          ${musclePillHtml(muscle)}
+          <span class="muted num" style="font-size:11px;flex:none">${esc(bestDate || '—')}</span>
+        </div>
+        <div class="pr-hero-val">${esc(bestDisp)}</div>
+        <div class="muted num" style="font-size:12px;margin-top:4px">
+          ${bestSet ? `Winning set: <b style="color:var(--text)">${esc(formatSetShort(bestSet, kind))}</b>` : 'No working sets recorded yet.'}
+        </div>
+      </div>
+
+      ${kind !== 'timed' && best1RM > 0 ? `
+        <div class="detail-section">
+          <div class="detail-section-title">Next Milestone</div>
+          <div class="row" style="margin-bottom:6px;font-size:12.5px">
+            <span class="num"><b style="color:var(--accent)">${away} ${u}</b> away from <b>${nextMilestone} ${u}</b> Est. 1RM</span>
+            <span class="muted num fixed">${msPct}%</span>
+          </div>
+          <div class="dm-track" style="height:8px"><div class="dm-track-fill" style="width:${msPct}%"></div></div>
+        </div>
+
+        <div class="detail-section">
+          <div class="detail-section-title">Rep-Max Estimates (Epley)</div>
+          <div class="rm-grid">
+            ${repMaxes.map((x) => `
+              <div class="rm-pill">
+                <div class="rm-lbl">${x.r}RM</div>
+                <div class="rm-wt">${x.w} ${u}</div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="detail-section">
+        <div class="detail-section-title">PR Progression Timeline</div>
+        ${timeline.length <= 1 ? `
+          <div class="muted" style="font-size:12.5px">
+            ${timeline.length === 1 ? `First recorded PR (${esc(bestDate)} — ${esc(formatSetShort(bestSet, kind))}). Log a heavier set to start your progression timeline.` : 'No PRs recorded yet.'}
+          </div>
+        ` : `
+          <div class="dm-timeline">
+            ${[...timeline].reverse().map((t) => {
+              const valStr = kind === 'timed' ? `${t.val}s` : `${Math.round(toDisplayWeight(t.val) * 10) / 10} ${u}`;
+              const dStr = t.delta > 0 ? (kind === 'timed' ? `+${t.delta}s` : `+${Math.round(toDisplayWeight(t.delta) * 10) / 10} ${u}`) : 'First PR';
+              return `
+                <div class="dm-tl-item">
+                  <div class="dm-row-main">
+                    <div class="dm-row-title num">${valStr} <span class="muted" style="font-size:11.5px;font-weight:500">· ${esc(formatSetShort(t.set, kind))}</span></div>
+                    <div class="dm-row-meta">${esc(t.date)}</div>
+                  </div>
+                  <span class="dm-status-badge ${t.delta > 0 ? 'is-trained' : ''}">${esc(dStr)}</span>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `}
+      </div>
+    `;
+    return renderDetailModalShell(toTitleCase(ex), `${muscle} · PR Deep-Dive`, body);
+  }
+
+  // H) EXERCISE HUB (3 TABS: History, Warm-Up, Notes)
+  if (d.type === 'ex-hub') {
+    const ex = d.ex;
+    const tab = d.tab || 'history';
+    const kind = getExKind(ex);
+    const muscle = getMuscle(ex) || 'Custom';
+    const exLogs = [...(state.logs || [])]
+      .filter((l) => l.ex === ex && l.sets && l.sets.length)
+      .sort((a, b) => (a.d < b.d ? 1 : -1));
+
+    let bestW = 0; let best1RM = 0; let bestSetVol = 0;
+    exLogs.forEach((l) => l.sets.forEach((s) => {
+      if (isWarmupSet(s)) return;
+      const wD = toDisplayWeight(s.w || 0);
+      const r = Number(s.r) || 0;
+      if (wD > bestW) bestW = wD;
+      const e1 = calc1RM(wD, r);
+      if (e1 > best1RM) best1RM = e1;
+      if (wD * r > bestSetVol) bestSetVol = wD * r;
+    }));
+
+    const barDisp = state.unit === 'lbs' ? 45 : 20;
+    const step = state.unit === 'lbs' ? 5 : 2.5;
+    const roundTo = (v) => Math.max(0, Math.round(v / step) * step);
+    const defaultTarget = d.warmupWt != null ? Number(d.warmupWt) : (bestW > 0 ? bestW : (state.unit === 'lbs' ? 135 : 60));
+    const showPlates = d.showPlates !== false;
+
+    let tabBody = '';
+    if (tab === 'history') {
+      tabBody = `
+        <div class="dm-kpi-grid">
+          <div class="dm-kpi">
+            <div class="dm-kpi-label">Best Weight</div>
+            <div class="dm-kpi-val is-accent" style="font-size:16px">${bestW > 0 ? `${bestW}${u}` : '—'}</div>
+          </div>
+          <div class="dm-kpi">
+            <div class="dm-kpi-label">Best e1RM</div>
+            <div class="dm-kpi-val" style="font-size:16px">${best1RM > 0 ? `${Math.round(best1RM * 10) / 10}${u}` : '—'}</div>
+          </div>
+          <div class="dm-kpi">
+            <div class="dm-kpi-label">Top Set Vol</div>
+            <div class="dm-kpi-val" style="font-size:16px">${bestSetVol > 0 ? `${Math.round(bestSetVol)}` : '—'}</div>
+          </div>
+        </div>
+        <div class="detail-section">
+          <div class="detail-section-title">Last 5 Sessions</div>
+          ${exLogs.length ? exLogs.slice(0, 5).map((l) => {
+            const working = l.sets.filter((s) => !isWarmupSet(s));
+            const vol = Math.round(working.reduce((a, s) => a + toDisplayWeight(s.w || 0) * (Number(s.r) || 0), 0));
+            return `
+              <div class="dm-list-row" style="flex-direction:column;align-items:flex-start;gap:4px">
+                <div class="row" style="width:100%">
+                  <b class="num">${esc(l.d)}</b>
+                  <span class="muted num fixed" style="font-size:11px">Vol: ${vol} ${u}</span>
+                </div>
+                <div class="muted num" style="font-size:12px">${working.map((s) => esc(formatSetShort(s, kind))).join(' · ') || 'Warm-ups only'}</div>
+              </div>
+            `;
+          }).join('') : '<div class="muted">No logged sessions for this exercise yet.</div>'}
+        </div>
+      `;
+    } else if (tab === 'warmup') {
+      const ramp = kind === 'weighted' ? [
+        { lbl: 'Warm-up 1 (Bar)', w: Math.min(barDisp, defaultTarget), r: 10, work: false },
+        { lbl: 'Warm-up 2 (50%)', w: roundTo(defaultTarget * 0.5), r: 8, work: false },
+        { lbl: 'Warm-up 3 (70%)', w: roundTo(defaultTarget * 0.7), r: 5, work: false },
+        { lbl: 'Warm-up 4 (85%)', w: roundTo(defaultTarget * 0.85), r: 2, work: false },
+        { lbl: 'Working Set', w: defaultTarget, r: 'Target', work: true }
+      ] : [
+        { lbl: 'Warm-up 1', w: 0, r: 6, work: false },
+        { lbl: 'Warm-up 2', w: 0, r: 10, work: false },
+        { lbl: 'Working Set', w: defaultTarget, r: 'Target', work: true }
+      ];
+      const plateInfo = kind === 'weighted' ? calculatePlates(defaultTarget, barDisp, state.unit) : null;
+      tabBody = `
+        <div class="detail-section">
+          <div class="detail-section-title">Target Working Weight (${u})</div>
+          <div class="row">
+            <input id="dm-warmup-wt" type="number" inputmode="decimal" step="${step}" value="${defaultTarget}">
+            ${kind === 'weighted' ? `<button type="button" class="${showPlates ? 'active' : 'ghost'} sm fixed" data-action="dm-toggle-plates">Plates</button>` : ''}
+          </div>
+        </div>
+        <div class="detail-section" id="dm-warmup-list">
+          <div class="detail-section-title">Progressive Warm-Up Ramp</div>
+          ${ramp.map((st) => `
+            <div class="dm-warmup-step ${st.work ? 'is-work' : ''}">
+              <div>
+                <div style="font-weight:700;font-size:13px">${st.lbl}</div>
+                ${showPlates && kind === 'weighted' && st.w > barDisp ? `<div class="muted num" style="font-size:11px">Side: ${calculatePlates(st.w, barDisp, state.unit).perSideList.map((x) => `${x.count}×${x.p}`).join(' + ') || 'Bar'}</div>` : ''}
+              </div>
+              <b class="num">${kind === 'weighted' ? `${st.w} ${u}` : 'BW'} × ${st.r}</b>
+            </div>
+          `).join('')}
+        </div>
+        ${showPlates && plateInfo && kind === 'weighted' ? `
+          <div class="detail-section">
+            <div class="detail-section-title">Working Weight Plates (${barDisp}${u} Bar)</div>
+            ${renderPlateResultHtml(defaultTarget, barDisp)}
+          </div>
+        ` : ''}
+      `;
+    } else {
+      const note = state.exNotes?.[ex] || '';
+      const groupObj = CHART_MUSCLE_GROUPS.find((g) => g.muscles.includes(muscle));
+      tabBody = `
+        <div class="detail-section">
+          <div class="row" style="margin-bottom:8px">
+            <span class="detail-section-title" style="margin:0">Form Cues &amp; Notes</span>
+            <span class="muted fixed" id="dm-cue-status" style="font-size:11px">Auto-saved</span>
+          </div>
+          <textarea id="dm-ex-notes-area" rows="5" data-ex-hub-note="${esc(ex)}" placeholder="Seat pin, pause cue, grip width, tempo...">${esc(note)}</textarea>
+        </div>
+        <div class="detail-section">
+          <div class="detail-section-title">Muscle Tag</div>
+          <div class="row">
+            ${musclePillHtml(muscle)}
+            ${groupObj ? `<button type="button" class="tonal sm fixed" data-action="dm-jump-prog-chart" data-group="${esc(groupObj.name)}" data-ex="${esc(ex)}">View Chart ↗</button>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    const body = `
+      <div class="dm-tabs" role="tablist">
+        <button type="button" class="dm-tab-btn ${tab === 'history' ? 'active' : ''}" data-action="dm-ex-tab" data-tab="history">History</button>
+        <button type="button" class="dm-tab-btn ${tab === 'warmup' ? 'active' : ''}" data-action="dm-ex-tab" data-tab="warmup">Warm-Up</button>
+        <button type="button" class="dm-tab-btn ${tab === 'notes' ? 'active' : ''}" data-action="dm-ex-tab" data-tab="notes">Notes</button>
+      </div>
+      ${tabBody}
+    `;
+    return renderDetailModalShell(toTitleCase(ex), `${muscle} · Exercise Hub`, body);
+  }
+
+  // I) DAILY PROTEIN / MACRO TRACKER
+  if (d.type === 'protein-detail') {
+    const date = today();
+    const pTarget = state.protein?.target || 150;
+    const pToday = state.protein?.logs?.[date] || 0;
+    const rem = Math.max(0, pTarget - pToday);
+    const pct = Math.min(100, Math.round((pToday / Math.max(1, pTarget)) * 100));
+    const entries = detailPrefs.proteinEntries?.[date] || [];
+
+    const days7 = [];
+    let maxBar = Math.max(pTarget, 20);
+    for (let i = 6; i >= 0; i--) {
+      const ds = shiftDays(date, -i);
+      const val = state.protein?.logs?.[ds] || 0;
+      if (val > maxBar) maxBar = val;
+      days7.push({ label: i === 0 ? 'Now' : new Date(ds + 'T00:00').toLocaleDateString('en', { weekday: 'short' }).slice(0, 2), val, hit: val >= pTarget });
+    }
+
+    const body = `
+      <div class="pr-hero-banner">
+        <div class="row" style="align-items:baseline">
+          <div class="pr-hero-val" style="margin-top:0">${pToday}g <span class="muted" style="font-size:15px;font-weight:600">/ ${pTarget}g</span></div>
+          <span class="dm-status-badge ${pToday >= pTarget ? 'is-optimal' : 'is-trained'} fixed">${pct}%</span>
+        </div>
+        <div class="muted num" style="font-size:12px;margin:4px 0 8px">${rem > 0 ? `${rem}g remaining today` : 'Daily goal hit!'}</div>
+        <div class="dm-track" style="height:9px"><div class="dm-track-fill ${pToday >= pTarget ? 'is-optimal' : ''}" style="width:${pct}%"></div></div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Quick Add</div>
+        <div class="dm-quick-chips" style="margin-bottom:10px">
+          ${[5, 10, 20, 25, 30].map((g) => `<button type="button" class="dm-quick-chip" data-action="dm-pro-add" data-g="${g}">+${g}g</button>`).join('')}
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <input id="dm-pro-label" type="text" placeholder="Optional label (e.g. Whey Shake)">
+        </div>
+        <div class="row">
+          <input id="dm-pro-custom" type="number" inputmode="numeric" value="25" placeholder="Grams" style="max-width:100px">
+          <button type="button" class="primary" data-action="dm-pro-add-custom">Add Protein</button>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Today's Entries (${entries.length})</div>
+        ${entries.length ? entries.map((en) => `
+          <div class="dm-list-row">
+            <div class="dm-row-main">
+              <div class="dm-row-title">${esc(en.label || 'Protein')}</div>
+              <div class="dm-row-meta">${esc(en.ts || '')}</div>
+            </div>
+            <span class="num" style="font-weight:800;color:var(--accent)">+${en.g}g</span>
+            <button type="button" class="muted-del-btn fixed" data-action="dm-pro-del" data-id="${esc(en.id)}" aria-label="Delete entry">×</button>
+          </div>
+        `).join('') : `<div class="muted" style="font-size:12px">${pToday > 0 ? `${pToday}g logged today (no itemized entries yet).` : 'Nothing logged today yet.'}</div>`}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Daily Goal</div>
+        <div class="dm-stepper">
+          <button type="button" class="ghost" data-action="dm-pro-goal" data-delta="-10">−</button>
+          <span>${pTarget}g</span>
+          <button type="button" class="ghost" data-action="dm-pro-goal" data-delta="10">+</button>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">7-Day Consistency</div>
+        <div class="dm-bars-7d">
+          ${days7.map((x) => {
+            const hPct = Math.max(x.val > 0 ? 8 : 0, Math.round((x.val / maxBar) * 100));
+            return `
+              <div class="dm-bar-col ${x.hit ? 'is-hit' : ''}">
+                <span class="dm-bar-val" style="font-size:9.5px">${x.val}</span>
+                <div class="dm-bar-track"><div class="dm-bar-fill" style="height:${hPct}%"></div></div>
+                <span class="dm-bar-lbl">${x.label}</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Floating Pill Options</div>
+        <div class="dm-list-row" style="border-top:0;padding-top:0">
+          <span style="font-size:13px;font-weight:600">Compact pill mode</span>
+          <button type="button" class="${detailPrefs.compactPill ? 'active' : 'ghost'} xs fixed" data-action="dm-toggle-pill-opt" data-opt="compactPill">${detailPrefs.compactPill ? 'ON' : 'OFF'}</button>
+        </div>
+        <div class="dm-list-row">
+          <span style="font-size:13px;font-weight:600">Hide pill while scrolling</span>
+          <button type="button" class="${detailPrefs.hidePillOnScroll ? 'active' : 'ghost'} xs fixed" data-action="dm-toggle-pill-opt" data-opt="hidePillOnScroll">${detailPrefs.hidePillOnScroll ? 'ON' : 'OFF'}</button>
+        </div>
+      </div>
+    `;
+    return renderDetailModalShell('Daily Protein', `${date} · ${pct}% of goal`, body);
+  }
+
+  // J) FULL SESSION INSPECTOR
+  if (d.type === 'session') {
+    const date = d.date;
+    const dayLogs = (state.logs || []).filter((l) => l.d === date && l.sets && l.sets.length);
+    const splitName = inferSessionSplit(dayLogs);
+    const durSec = Number(state.sessions?.[date]?.durationSec) || 0;
+    const durMins = Math.round(durSec / 60);
+    let workingSets = 0; let volume = 0; let prCount = 0;
+    const muscles = {};
+    dayLogs.forEach((l) => {
+      const m = getMuscle(l.ex) || 'Custom';
+      l.sets.forEach((s) => {
+        if (isWarmupSet(s)) return;
+        workingSets += 1;
+        muscles[m] = (muscles[m] || 0) + 1;
+        volume += (Number(s.r) || 0) * toDisplayWeight(s.w || 0);
+        if (checkPRs(l.ex, s, l)) prCount += 1;
+      });
+    });
+    const sessionNote = dayLogs[0]?.note || '';
+
+    const body = `
+      <div class="dm-kpi-grid">
+        <button type="button" class="dm-kpi is-drilldown" data-action="dm-sess-edit-dur" style="border:0;text-align:left">
+          <div class="dm-kpi-label">Duration ✎</div>
+          <div class="dm-kpi-val is-accent" style="font-size:17px">${formatDur(durSec)}</div>
+        </button>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Working Sets</div>
+          <div class="dm-kpi-val" style="font-size:17px">${workingSets}</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Volume</div>
+          <div class="dm-kpi-val" style="font-size:17px">${Math.round(volume).toLocaleString()}</div>
+          <div class="dm-kpi-sub">${u}${prCount ? ` · ${prCount} PR` : ''}</div>
+        </div>
+      </div>
+
+      ${d.editingDur ? `
+        <div class="detail-section">
+          <div class="detail-section-title">Edit Session Duration (Minutes)</div>
+          <div class="row">
+            <input id="dm-sess-dur-mins" type="number" inputmode="numeric" min="0" max="600" value="${durMins}">
+            <button type="button" class="primary sm fixed" data-action="dm-sess-save-dur" data-date="${esc(date)}">Save</button>
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="dm-pill-row wrap">
+        ${Object.entries(muscles).sort((a, b) => b[1] - a[1]).map(([m, c]) => `<span class="muscle-pill mg-${esc(m.toLowerCase().replace(/[^a-z0-9]+/g, '-'))}">${esc(m)} ${c}</span>`).join('')}
+      </div>
+
+      ${dayLogs.map((l) => {
+        const kind = getExKind(l.ex);
+        let top1RM = 0;
+        l.sets.forEach((s) => { if (!isWarmupSet(s)) top1RM = Math.max(top1RM, calc1RM(toDisplayWeight(s.w || 0), Number(s.r) || 0)); });
+        return `
+          <div class="detail-section">
+            <div class="row" style="margin-bottom:8px">
+              <b style="text-transform:capitalize">${esc(toTitleCase(l.ex))}</b>
+              <span class="muted num fixed" style="font-size:11px">${top1RM > 0 ? `e1RM ${Math.round(top1RM * 10) / 10}${u}` : ''}</span>
+            </div>
+            ${l.sets.map((s, idx) => {
+              const isW = isWarmupSet(s);
+              const isPR = !isW && checkPRs(l.ex, s, l);
+              return `
+                <div class="dm-list-row" style="padding:7px 0">
+                  <span class="muted num" style="width:42px;flex:none">${isW ? 'W' : `Set ${idx + 1}`}</span>
+                  <span class="num" style="flex:1;font-weight:700">${esc(formatSetShort(s, kind))}${s.rpe ? ` <span class="muted" style="font-weight:500">@${s.rpe}</span>` : ''}</span>
+                  ${isPR ? '<span class="dm-status-badge is-trained">PR</span>' : isW ? '<span class="dm-status-badge">Warmup</span>' : ''}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `;
+      }).join('')}
+
+      ${dayLogs.length ? `
+        <div class="detail-section">
+          <div class="detail-section-title">Session Note</div>
+          <textarea id="dm-sess-note" rows="2" placeholder="How did this session feel?">${esc(sessionNote)}</textarea>
+          <button type="button" class="tonal sm" data-action="dm-sess-save-note" data-date="${esc(date)}" style="margin-top:8px;width:100%">Save Note</button>
+        </div>
+      ` : ''}
+
+      <div class="detail-section" style="display:flex;flex-direction:column;gap:8px">
+        <button type="button" class="primary" data-action="dm-repeat-session" data-date="${esc(date)}">Repeat This Workout</button>
+        <div class="cloud-grid" style="margin-top:0">
+          <button type="button" class="tonal" data-action="edit-history-day" data-date="${esc(date)}">Edit Session</button>
+          <button type="button" class="danger" data-action="dm-delete-session" data-date="${esc(date)}">Delete Session</button>
+        </div>
+      </div>
+    `;
+    return renderDetailModalShell(splitName, `${date}${prCount ? ` · ${prCount} PR${prCount === 1 ? '' : 's'}` : ''}`, body);
+  }
+
+  // K) SPLIT BLUEPRINT MODAL
+  if (d.type === 'split-blueprint') {
+    const [si, di] = String(d.sd || '').split(':').map(Number);
+    const sp = state.sp?.[si];
+    const day = sp?.days?.[di];
+    if (!day) return '';
+
+    const muscles = [...new Set(day.e.map((x) => getMuscle(x)).filter(Boolean))];
+    const matchingRuns = getAllSessionsMeta().filter((s) => s.split === day.n);
+    const lastRun = matchingRuns[0]?.date || '—';
+    const avgVol = matchingRuns.length ? Math.round(matchingRuns.reduce((a, s) => a + s.volume, 0) / matchingRuns.length) : 0;
+
+    const body = `
+      <div class="dm-kpi-grid cols-2">
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Last Performed</div>
+          <div class="dm-kpi-val" style="font-size:16px">${esc(lastRun)}</div>
+        </div>
+        <div class="dm-kpi">
+          <div class="dm-kpi-label">Avg Volume</div>
+          <div class="dm-kpi-val is-accent" style="font-size:16px">${avgVol ? `${avgVol.toLocaleString()} ${u}` : '—'}</div>
+        </div>
+      </div>
+
+      ${muscles.length ? `
+        <div class="dm-pill-row wrap">
+          ${muscles.map((m) => musclePillHtml(m)).join('')}
+        </div>
+      ` : ''}
+
+      <div class="detail-section">
+        <div class="detail-section-title">Default Exercises (${day.e.length})</div>
+        ${day.e.map((ex, i) => `
+          <div class="dm-list-row">
+            <div class="dm-row-main">
+              <div class="dm-row-title">${esc(toTitleCase(ex))}</div>
+              <div class="dm-row-meta">${esc(getMuscle(ex) || 'Custom')}</div>
+            </div>
+            <button type="button" class="ghost xs fixed" data-action="dm-bp-move" data-sd="${esc(d.sd)}" data-idx="${i}" data-dir="-1" ${i === 0 ? 'disabled' : ''}>↑</button>
+            <button type="button" class="ghost xs fixed" data-action="dm-bp-move" data-sd="${esc(d.sd)}" data-idx="${i}" data-dir="1" ${i === day.e.length - 1 ? 'disabled' : ''}>↓</button>
+            <button type="button" class="muted-del-btn fixed" data-action="dm-bp-del" data-sd="${esc(d.sd)}" data-idx="${i}">×</button>
+          </div>
+        `).join('')}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-section-title">Add Exercise to Split</div>
+        <div class="row">
+          <select id="dm-bp-add-select">
+            ${state.ex.filter((e) => !day.e.includes(e.n)).map((e) => `<option value="${esc(e.n)}">${esc(e.n)} (${esc(e.m)})</option>`).join('')}
+          </select>
+          <button type="button" class="primary sm fixed" data-action="dm-bp-add" data-sd="${esc(d.sd)}">Add</button>
+        </div>
+      </div>
+    `;
+    return renderDetailModalShell(day.n, `${sp.n} · Split Blueprint`, body);
+  }
+
   return '';
 }
 
@@ -2603,6 +4187,14 @@ function render(resetScroll = false, animateTab = false) {
     progress: viewProgress,
     settings: viewSettings
   };
+
+  // Snapshot horizontal scroll of every pill-bar before rebuilding panels
+  document.querySelectorAll('.pill-bar[data-glide-id]').forEach((bar) => {
+    const gid = bar.dataset.glideId;
+    if (gid && !bar.closest('#modal')) {
+      motion.glideScrolls[gid] = bar.scrollLeft;
+    }
+  });
 
   const track = $('#tab-track');
   if (track) {
@@ -2658,7 +4250,7 @@ function render(resetScroll = false, animateTab = false) {
   let fabEl = bubbleEl.querySelector('.protein-fab');
   if (!fabEl) {
     bubbleEl.innerHTML = `
-      <button class="protein-fab ${pDone ? 'done' : ''}" data-action="open-protein" title="Daily Protein Counter" style="--p-pct:${pPctStr};--p-ratio:${pRatio.toFixed(3)}">
+      <button class="protein-fab ${pDone ? 'done' : ''} ${detailPrefs.compactPill ? 'is-compact' : ''}" data-action="open-protein" title="Daily Protein Counter" style="--p-pct:${pPctStr};--p-ratio:${pRatio.toFixed(3)}">
         <span class="protein-fab-fill" aria-hidden="true"></span>
         <span class="protein-fab-label"><span class="protein-fab-dot" aria-hidden="true"></span><span class="num protein-fab-text">${pToday}/${pTarget}g</span></span>
       </button>
@@ -2666,6 +4258,7 @@ function render(resetScroll = false, animateTab = false) {
     fabEl = bubbleEl.querySelector('.protein-fab');
   } else {
     fabEl.classList.toggle('done', pDone);
+    fabEl.classList.toggle('is-compact', Boolean(detailPrefs.compactPill));
     fabEl.style.setProperty('--p-pct', pPctStr);
     fabEl.style.setProperty('--p-ratio', pRatio.toFixed(3));
     const textEl = fabEl.querySelector('.protein-fab-text');
@@ -2710,17 +4303,34 @@ function render(resetScroll = false, animateTab = false) {
   motion.lastWorkoutDone = doneSetsNow;
   motion.lastSegPcts = nextSegPcts;
 
-  const dockItems = NAV_ITEMS.slice(0, 4);
-  const [settingsKey, settingsLabel, settingsIcon] = NAV_ITEMS[4];
-  $('#nav').innerHTML = `
-    <div class="dock-pill">
-      <div class="nav-glide"></div>
-      ${dockItems.map(([key, label, icon]) =>
-        `<button data-action="tab" data-tab="${key}" class="dock-btn ${ui.tab === key ? 'active' : ''}" aria-label="${label}" title="${label}">${icon}${renderNavBadge(key)}</button>`
-      ).join('')}
-    </div>
-    <button data-action="tab" data-tab="${settingsKey}" class="dock-circle-btn ${ui.tab === settingsKey ? 'active' : ''}" aria-label="${settingsLabel}" title="${settingsLabel}">${settingsIcon}${renderNavBadge(settingsKey)}</button>
-  `;
+  const navEl = $('#nav');
+  if (navEl && !navEl.querySelector('.dock-pill')) {
+    const dockItems = NAV_ITEMS.slice(0, 4);
+    const [settingsKey, settingsLabel, settingsIcon] = NAV_ITEMS[4];
+    navEl.innerHTML = `
+      <div class="dock-pill">
+        <div class="nav-glide"></div>
+        ${dockItems.map(([key, label, icon]) =>
+          `<button data-action="tab" data-tab="${key}" class="dock-btn ${ui.tab === key ? 'active' : ''}" aria-label="${label}" title="${label}">${icon}${renderNavBadge(key)}</button>`
+        ).join('')}
+      </div>
+      <button data-action="tab" data-tab="${settingsKey}" class="dock-circle-btn ${ui.tab === settingsKey ? 'active' : ''}" aria-label="${settingsLabel}" title="${settingsLabel}">${settingsIcon}${renderNavBadge(settingsKey)}</button>
+    `;
+  } else if (navEl) {
+    // Update persistent #nav in place so .nav-glide never tears down or jumps
+    NAV_ITEMS.forEach(([key]) => {
+      const btn = navEl.querySelector(`button[data-tab="${key}"]`);
+      if (!btn) return;
+      btn.classList.toggle('active', ui.tab === key);
+      const oldBadge = btn.querySelector('.nav-badge');
+      const nextBadgeHtml = renderNavBadge(key);
+      if (!nextBadgeHtml && oldBadge) oldBadge.remove();
+      else if (nextBadgeHtml && !oldBadge) btn.insertAdjacentHTML('beforeend', nextBadgeHtml);
+      else if (nextBadgeHtml && oldBadge && oldBadge.outerHTML !== nextBadgeHtml) {
+        oldBadge.outerHTML = nextBadgeHtml;
+      }
+    });
+  }
 
   if (motion.squashAction) {
     const target = document.querySelector(motion.squashAction);
@@ -2806,13 +4416,18 @@ function buildWorkoutSummary(date) {
       if (checkPRs(l.ex, s, l) && !prs.includes(l.ex)) prs.push(l.ex);
     });
   });
+  const splitName = inferSessionSplit(dayLogs);
+  const prevSession = getAllSessionsMeta().find((s) => s.date < date && s.split === splitName) || null;
+  ui.editingSummaryDur = false;
   return {
     date,
+    splitName,
     durationSec: getSessionElapsedSec(date),
     exerciseCount: dayLogs.length,
     workingSets,
     volume: Math.round(volume * 10) / 10,
-    prs
+    prs,
+    prevSession
   };
 }
 
@@ -3476,6 +5091,8 @@ document.addEventListener('click', async (e) => {
     recordModalOrigin(btn);
     ui.exPickerSearch = '';
     ui.exPickerMuscle = 'ALL';
+    delete motion.glideRects['picker-muscle'];
+    delete motion.glideScrolls['picker-muscle'];
     motion.searchOpen['ex-picker'] = false;
     ui.modal = 'ex-picker';
     render();
@@ -3703,6 +5320,343 @@ document.addEventListener('click', async (e) => {
     closeModalSmooth();
     return;
   }
+  if (action === 'open-detail') {
+    e.stopPropagation();
+    const kind = btn.dataset.detail;
+    if (kind === 'streak') openDetailModal({ type: 'streak' });
+    else if (kind === 'workouts') openDetailModal({ type: 'workouts', splitFilter: 'ALL', search: '' });
+    else if (kind === 'month') openDetailModal({ type: 'month', month: ui.calMonth });
+    else if (kind === 'cal-jump') openDetailModal({ type: 'cal-jump', year: Number(ui.calMonth.slice(0, 4)) });
+    else if (kind === 'muscle-chart') openDetailModal({ type: 'muscle-chart', group: btn.dataset.group, mode: ui.chartMode, timeframe: 'ALL', hiddenEx: [], tip: null });
+    else if (kind === 'muscle-volume') openDetailModal({ type: 'muscle-volume', muscle: btn.dataset.muscle, editingTarget: false });
+    else if (kind === 'pr-deep') openDetailModal({ type: 'pr-deep', ex: btn.dataset.ex });
+    else if (kind === 'ex-hub') openDetailModal({ type: 'ex-hub', ex: btn.dataset.ex, tab: 'history', showPlates: true });
+    else if (kind === 'session') openDetailModal({ type: 'session', date: btn.dataset.date, editingDur: false });
+    else if (kind === 'split-blueprint') openDetailModal({ type: 'split-blueprint', sd: btn.dataset.sd });
+    return;
+  }
+  if (action === 'summary-edit-dur') {
+    ui.editingSummaryDur = !ui.editingSummaryDur;
+    render();
+    return;
+  }
+  if (action === 'summary-save-dur') {
+    const mins = Math.max(0, Math.min(600, Math.round(Number($('#summary-dur-mins')?.value) || 0)));
+    const dt = ui.summaryData?.date;
+    if (dt) {
+      state.sessions = state.sessions || {};
+      state.sessions[dt] = { ...(state.sessions[dt] || {}), durationSec: mins * 60 };
+      ui.summaryData.durationSec = mins * 60;
+      ui.editingSummaryDur = false;
+      toast(`Duration set to ${mins}m`);
+      await save();
+    }
+    return;
+  }
+  if (action === 'dm-ex-tab') {
+    haptic(6);
+    if (ui.detail) ui.detail.tab = btn.dataset.tab;
+    render();
+    return;
+  }
+  if (action === 'dm-toggle-plates') {
+    haptic(6);
+    if (ui.detail) ui.detail.showPlates = ui.detail.showPlates === false ? true : false;
+    render();
+    return;
+  }
+  if (action === 'dm-jump-prog-chart') {
+    const grp = btn.dataset.group;
+    const ex = btn.dataset.ex;
+    closeModalSmooth();
+    ui.progressSub = 'charts';
+    switchTab('progress', true, true);
+    setTimeout(() => {
+      openDetailModal({ type: 'muscle-chart', group: grp, mode: ui.chartMode, timeframe: 'ALL', hiddenEx: [], tip: { ex, date: '' } });
+    }, 220);
+    return;
+  }
+  if (action === 'dm-pro-add') {
+    haptic(8);
+    const g = Math.round(Number(btn.dataset.g) || 0);
+    const lbl = ($('#dm-pro-label')?.value || '').trim() || `Quick +${g}g`;
+    if (g > 0) {
+      const dt = today();
+      state.protein = state.protein || { target: 150, logs: {}, presets: [...DEFAULT_PROTEIN_PRESETS] };
+      state.protein.logs[dt] = Math.max(0, (state.protein.logs[dt] || 0) + g);
+      detailPrefs.proteinEntries = detailPrefs.proteinEntries || {};
+      detailPrefs.proteinEntries[dt] = detailPrefs.proteinEntries[dt] || [];
+      detailPrefs.proteinEntries[dt].unshift({ id: String(Date.now()) + Math.random().toString(36).slice(2, 6), g, label: lbl, ts: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
+      saveDetailPrefs();
+      toast(`+${g}g logged`);
+      await save();
+    }
+    return;
+  }
+  if (action === 'dm-pro-add-custom') {
+    const g = Math.round(Number($('#dm-pro-custom')?.value) || 0);
+    if (g <= 0) return toast('Enter grams to add');
+    const lbl = ($('#dm-pro-label')?.value || '').trim() || `${g}g protein`;
+    haptic(8);
+    const dt = today();
+    state.protein = state.protein || { target: 150, logs: {}, presets: [...DEFAULT_PROTEIN_PRESETS] };
+    state.protein.logs[dt] = Math.max(0, (state.protein.logs[dt] || 0) + g);
+    detailPrefs.proteinEntries = detailPrefs.proteinEntries || {};
+    detailPrefs.proteinEntries[dt] = detailPrefs.proteinEntries[dt] || [];
+    detailPrefs.proteinEntries[dt].unshift({ id: String(Date.now()) + Math.random().toString(36).slice(2, 6), g, label: lbl, ts: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
+    saveDetailPrefs();
+    toast(`+${g}g (${lbl})`);
+    await save();
+    return;
+  }
+  if (action === 'dm-pro-del') {
+    haptic(8);
+    const id = btn.dataset.id;
+    const dt = today();
+    const list = detailPrefs.proteinEntries?.[dt] || [];
+    const idxE = list.findIndex((x) => x.id === id);
+    if (idxE >= 0) {
+      const removed = list.splice(idxE, 1)[0];
+      state.protein = state.protein || { target: 150, logs: {}, presets: [...DEFAULT_PROTEIN_PRESETS] };
+      state.protein.logs[dt] = Math.max(0, (state.protein.logs[dt] || 0) - (removed.g || 0));
+      if (!state.protein.logs[dt]) delete state.protein.logs[dt];
+      saveDetailPrefs();
+      toast(`Removed ${removed.g}g`, {
+        actionLabel: 'Undo',
+        duration: 3500,
+        onAction: async () => {
+          detailPrefs.proteinEntries[dt].splice(idxE, 0, removed);
+          state.protein.logs[dt] = (state.protein.logs[dt] || 0) + (removed.g || 0);
+          saveDetailPrefs();
+          await save();
+        }
+      });
+      await save();
+    }
+    return;
+  }
+  if (action === 'dm-pro-goal') {
+    haptic(6);
+    const delta = Number(btn.dataset.delta) || 0;
+    state.protein = state.protein || { target: 150, logs: {}, presets: [...DEFAULT_PROTEIN_PRESETS] };
+    state.protein.target = Math.max(20, Math.min(500, (state.protein.target || 150) + delta));
+    await save();
+    return;
+  }
+  if (action === 'dm-toggle-pill-opt') {
+    haptic(6);
+    const opt = btn.dataset.opt;
+    if (opt === 'compactPill' || opt === 'hidePillOnScroll') {
+      detailPrefs[opt] = !detailPrefs[opt];
+      saveDetailPrefs();
+      const fab = document.querySelector('.protein-fab');
+      if (fab && opt === 'compactPill') fab.classList.toggle('is-compact', detailPrefs.compactPill);
+      if (fab && opt === 'hidePillOnScroll' && !detailPrefs.hidePillOnScroll) fab.classList.remove('is-scroll-hidden');
+      render();
+    }
+    return;
+  }
+  if (action === 'dm-sess-edit-dur') {
+    if (ui.detail) ui.detail.editingDur = !ui.detail.editingDur;
+    render();
+    return;
+  }
+  if (action === 'dm-sess-save-dur') {
+    const dt = btn.dataset.date;
+    const mins = Math.max(0, Math.min(600, Math.round(Number($('#dm-sess-dur-mins')?.value) || 0)));
+    state.sessions = state.sessions || {};
+    state.sessions[dt] = { ...(state.sessions[dt] || {}), durationSec: mins * 60 };
+    if (ui.detail) ui.detail.editingDur = false;
+    toast(`Duration updated (${mins}m)`);
+    await save();
+    return;
+  }
+  if (action === 'dm-sess-save-note') {
+    const dt = btn.dataset.date;
+    const val = ($('#dm-sess-note')?.value || '').trim();
+    const firstLog = (state.logs || []).find((l) => l.d === dt && l.sets && l.sets.length);
+    if (firstLog) {
+      firstLog.note = val;
+      toast('Session note saved');
+      await save();
+    }
+    return;
+  }
+  if (action === 'dm-repeat-session') {
+    const dt = btn.dataset.date;
+    const tod = today();
+    const hasTodayActive = Boolean(state.sessions?.[tod]?.activeStart || state.logs.some((l) => l.d === tod && l.sets.length));
+    if (hasTodayActive && !confirm('You already have a workout logged/active today. Add these exercises to today?')) return;
+    const srcEx = [...new Set(state.logs.filter((l) => l.d === dt && l.sets.length).map((l) => l.ex))];
+    ui.activeDate = tod;
+    ui.splitDay = '';
+    srcEx.forEach((ex) => { if (!ui.extraEx.includes(ex)) ui.extraEx.push(ex); });
+    ui.openEx = srcEx[0] || null;
+    closeModalSmooth();
+    switchTab('workout', true, true);
+    toast(`Loaded ${srcEx.length} exercises for today`);
+    return;
+  }
+  if (action === 'dm-delete-session') {
+    const dt = btn.dataset.date;
+    if (!confirm(`Delete all logged sets on ${dt}?`)) return;
+    state.logs = state.logs.filter((l) => l.d !== dt);
+    if (state.sessions?.[dt]) delete state.sessions[dt];
+    if (state.exOrder?.[dt]) delete state.exOrder[dt];
+    closeModalSmooth();
+    toast(`Deleted session (${dt})`);
+    await save();
+    return;
+  }
+  if (action === 'dm-bp-move') {
+    const [si, di] = String(btn.dataset.sd || '').split(':').map(Number);
+    const day = state.sp?.[si]?.days?.[di];
+    const idx = Number(btn.dataset.idx);
+    const tgt = idx + Number(btn.dataset.dir);
+    if (day && tgt >= 0 && tgt < day.e.length) {
+      const [item] = day.e.splice(idx, 1);
+      day.e.splice(tgt, 0, item);
+      await save();
+    }
+    return;
+  }
+  if (action === 'dm-bp-del') {
+    const [si, di] = String(btn.dataset.sd || '').split(':').map(Number);
+    const day = state.sp?.[si]?.days?.[di];
+    const idx = Number(btn.dataset.idx);
+    if (day && day.e[idx] != null) {
+      day.e.splice(idx, 1);
+      await save();
+    }
+    return;
+  }
+  if (action === 'dm-bp-add') {
+    const [si, di] = String(btn.dataset.sd || '').split(':').map(Number);
+    const day = state.sp?.[si]?.days?.[di];
+    const ex = $('#dm-bp-add-select')?.value;
+    if (day && ex && !day.e.includes(ex)) {
+      day.e.push(ex);
+      toast(`Added ${ex}`);
+      await save();
+    }
+    return;
+  }
+  if (action === 'dm-jump-date') {
+    const targetDate = btn.dataset.date;
+    ui.selectedHistoryDate = targetDate;
+    ui.calMonth = targetDate.slice(0, 7);
+    closeModalSmooth();
+    if (ui.tab !== 'history') switchTab('history', false);
+    return;
+  }
+  if (action === 'dm-set-goal') {
+    haptic(8);
+    detailPrefs.weeklyGoal = Math.min(7, Math.max(1, Number(btn.dataset.goal) || 1));
+    saveDetailPrefs();
+    render();
+    return;
+  }
+  if (action === 'dm-workout-split') {
+    haptic(6);
+    if (ui.detail) ui.detail.splitFilter = btn.dataset.split || 'ALL';
+    render();
+    return;
+  }
+  if (action === 'dm-month-shift') {
+    haptic(6);
+    if (ui.detail) ui.detail.month = shiftMonthStr(ui.detail.month || ui.calMonth, Number(btn.dataset.delta) || 0);
+    render();
+    return;
+  }
+  if (action === 'dm-jump-year') {
+    haptic(6);
+    if (ui.detail) ui.detail.year = (Number(ui.detail.year) || Number(ui.calMonth.slice(0, 4))) + (Number(btn.dataset.delta) || 0);
+    render();
+    return;
+  }
+  if (action === 'dm-pick-month') {
+    haptic(8);
+    ui.calMonth = btn.dataset.ym;
+    closeModalSmooth();
+    return;
+  }
+  if (action === 'dm-jump-today') {
+    haptic(8);
+    const tod = today();
+    ui.selectedHistoryDate = tod;
+    ui.calMonth = tod.slice(0, 7);
+    closeModalSmooth();
+    return;
+  }
+  if (action === 'dm-chart-mode') {
+    haptic(6);
+    if (ui.detail) {
+      ui.detail.mode = btn.dataset.mode;
+      ui.detail.tip = null;
+    }
+    render();
+    return;
+  }
+  if (action === 'dm-chart-tf') {
+    haptic(6);
+    if (ui.detail) {
+      ui.detail.timeframe = btn.dataset.tf;
+      ui.detail.tip = null;
+    }
+    render();
+    return;
+  }
+  if (action === 'dm-chart-toggle-ex') {
+    haptic(6);
+    if (ui.detail) {
+      const ex = btn.dataset.ex;
+      const list = new Set(ui.detail.hiddenEx || []);
+      if (list.has(ex)) list.delete(ex);
+      else list.add(ex);
+      ui.detail.hiddenEx = [...list];
+      ui.detail.tip = null;
+    }
+    render();
+    return;
+  }
+  if (action === 'dm-chart-show-all') {
+    haptic(6);
+    if (ui.detail) {
+      ui.detail.hiddenEx = [];
+      ui.detail.tip = null;
+    }
+    render();
+    return;
+  }
+  if (action === 'dm-chart-dot') {
+    e.stopPropagation();
+    if (ui.detail) ui.detail.tip = { ex: btn.dataset.ex, date: btn.dataset.date };
+    render();
+    return;
+  }
+  if (action === 'dm-toggle-edit-target') {
+    haptic(6);
+    if (ui.detail) ui.detail.editingTarget = !ui.detail.editingTarget;
+    render();
+    return;
+  }
+  if (action === 'dm-step-target') {
+    haptic(6);
+    if (ui.detail && ui.detail.muscle) {
+      const m = ui.detail.muscle;
+      const cur = getMuscleTarget(m);
+      const delta = Number(btn.dataset.delta) || 0;
+      if (btn.dataset.bound === 'min') {
+        cur.min = Math.max(0, Math.min(cur.max - 1, cur.min + delta));
+      } else {
+        cur.max = Math.max(cur.min + 1, Math.min(60, cur.max + delta));
+      }
+      detailPrefs.muscleTargets[m] = cur;
+      saveDetailPrefs();
+      render();
+    }
+    return;
+  }
   if (action === 'prog-sub') {
     haptic(6);
     ui.progressSub = btn.dataset.sub;
@@ -3721,12 +5675,14 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'toggle-mg-collapse') {
+    e.stopPropagation();
     const grp = btn.dataset.group;
     ui.collapsedGroups[grp] = !ui.collapsedGroups[grp];
     render();
     return;
   }
   if (action === 'select-chart-ex') {
+    e.stopPropagation();
     const grp = btn.dataset.group;
     const ex = btn.dataset.ex;
     haptic(6);
@@ -3747,6 +5703,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'chart-dot') {
+    e.stopPropagation();
     const nextTip = { group: btn.dataset.group, ex: btn.dataset.ex, date: btn.dataset.date };
     const same = ui.chartTooltip && ui.chartTooltip.group === nextTip.group && ui.chartTooltip.ex === nextTip.ex && ui.chartTooltip.date === nextTip.date;
     ui.chartTooltip = same ? null : nextTip;
@@ -3754,6 +5711,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'close-chart-tip') {
+    e.stopPropagation();
     ui.chartTooltip = null;
     render();
     return;
@@ -3864,10 +5822,8 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'open-protein') {
-    recordModalOrigin(btn);
-    ui.proteinManage = false;
-    ui.modal = 'protein';
-    render();
+    e.stopPropagation();
+    openDetailModal({ type: 'protein-detail' });
     return;
   }
   if (action === 'toggle-protein-manage') {
@@ -4188,6 +6144,59 @@ document.addEventListener('change', async (e) => {
 });
 
 document.addEventListener('input', async (e) => {
+  if (e.target.dataset?.exHubNote) {
+    const ex = e.target.dataset.exHubNote;
+    state.exNotes = state.exNotes || {};
+    state.exNotes[ex] = e.target.value;
+    const stEl = $('#dm-cue-status');
+    if (stEl) stEl.textContent = 'Saving...';
+    await DB.set(state);
+    scheduleAutoBackup();
+    if (stEl) stEl.textContent = 'Saved ✓';
+    return;
+  }
+  if (e.target.id === 'dm-warmup-wt') {
+    if (ui.detail && ui.detail.type === 'ex-hub') {
+      const val = Number(e.target.value);
+      if (Number.isFinite(val) && val >= 0) {
+        ui.detail.warmupWt = val;
+        const barDisp = state.unit === 'lbs' ? 45 : 20;
+        const step = state.unit === 'lbs' ? 5 : 2.5;
+        const roundTo = (v) => Math.max(0, Math.round(v / step) * step);
+        const u = unitLabel();
+        const kind = getExKind(ui.detail.ex);
+        const showPlates = ui.detail.showPlates !== false;
+        const listEl = $('#dm-warmup-list');
+        if (listEl && kind === 'weighted') {
+          const ramp = [
+            { lbl: 'Warm-up 1 (Bar)', w: Math.min(barDisp, val), r: 10, work: false },
+            { lbl: 'Warm-up 2 (50%)', w: roundTo(val * 0.5), r: 8, work: false },
+            { lbl: 'Warm-up 3 (70%)', w: roundTo(val * 0.7), r: 5, work: false },
+            { lbl: 'Warm-up 4 (85%)', w: roundTo(val * 0.85), r: 2, work: false },
+            { lbl: 'Working Set', w: val, r: 'Target', work: true }
+          ];
+          listEl.innerHTML = `<div class="detail-section-title">Progressive Warm-Up Ramp</div>` + ramp.map((st) => `
+            <div class="dm-warmup-step ${st.work ? 'is-work' : ''}">
+              <div>
+                <div style="font-weight:700;font-size:13px">${st.lbl}</div>
+                ${showPlates && st.w > barDisp ? `<div class="muted num" style="font-size:11px">Side: ${calculatePlates(st.w, barDisp, state.unit).perSideList.map((x) => `${x.count}×${x.p}`).join(' + ') || 'Bar'}</div>` : ''}
+              </div>
+              <b class="num">${st.w} ${u} × ${st.r}</b>
+            </div>
+          `).join('');
+        }
+      }
+    }
+    return;
+  }
+  if (e.target.id === 'dm-workouts-search') {
+    if (ui.detail && ui.detail.type === 'workouts') {
+      ui.detail.search = e.target.value;
+      const box = $('#dm-workouts-list');
+      if (box) box.innerHTML = buildWorkoutsListHtml(getAllSessionsMeta(), ui.detail.splitFilter || 'ALL', ui.detail.search);
+    }
+    return;
+  }
   if (e.target.id === 'accent-color-picker') {
     const mode = ui.accentEditMode || (state.theme === 'light' ? 'light' : 'dark');
     if (setAccentForMode(mode, e.target.value)) {
@@ -4360,6 +6369,16 @@ function setupFluidInteractions() {
     if (target?.classList?.contains('tab-panel')) {
       if (target.scrollLeft !== 0) target.scrollLeft = 0;
       if (target.dataset.tabPanel === ui.tab) syncHeaderScrollState();
+      if (detailPrefs.hidePillOnScroll) {
+        const fab = document.querySelector('.protein-fab');
+        if (fab) {
+          fab.classList.add('is-scroll-hidden');
+          clearTimeout(motion.pillScrollTimer);
+          motion.pillScrollTimer = setTimeout(() => fab.classList.remove('is-scroll-hidden'), 420);
+        }
+      }
+    } else if (target?.classList?.contains('pill-bar') && target.dataset?.glideId) {
+      motion.glideScrolls[target.dataset.glideId] = target.scrollLeft;
     }
   }, { passive: true, capture: true });
   syncHeaderScrollState();
@@ -4368,7 +6387,7 @@ function setupFluidInteractions() {
   window.addEventListener('resize', () => {
     requestAnimationFrame(() => {
       syncTabTrack(false, 0);
-      syncGlideIndicators();
+      syncGlideIndicators({ snapOnly: true });
     });
   }, { passive: true });
 
@@ -4381,6 +6400,124 @@ function setupFluidInteractions() {
       if (addBtn) addBtn.click();
     }
   });
+
+  // 2b. Browser popstate closes open DetailModal instead of leaving app
+  window.addEventListener('popstate', () => {
+    if (ui.modal === 'detail') {
+      closeModalSmooth(true);
+    }
+  });
+
+  // 2c. Keyboard activation (Enter/Space) for clickable bento & volume cards
+  document.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[role="button"][data-action="open-detail"]')) {
+      e.preventDefault();
+      e.target.click();
+    }
+  });
+
+  // 2d. Swipe-down gesture on DetailModal header to dismiss smoothly
+  let dmDrag = null;
+  document.addEventListener('pointerdown', (e) => {
+    const zone = e.target.closest('[data-detail-drag]');
+    if (!zone || e.target.closest('button')) return;
+    const sheet = zone.closest('.detail-modal');
+    if (!sheet) return;
+    dmDrag = { sheet, startY: e.clientY, curY: 0, startTime: Date.now() };
+    sheet.style.transition = 'none';
+  });
+  document.addEventListener('pointermove', (e) => {
+    if (!dmDrag) return;
+    const dy = Math.max(0, e.clientY - dmDrag.startY);
+    dmDrag.curY = dy;
+    dmDrag.sheet.style.transform = `translate3d(0, ${dy}px, 0)`;
+  });
+  const endDmDrag = () => {
+    if (!dmDrag) return;
+    const { sheet, curY, startTime } = dmDrag;
+    dmDrag = null;
+    const velocity = curY / Math.max(1, Date.now() - startTime);
+    if (curY > 72 || velocity > 0.55) {
+      sheet.style.transition = 'transform 0.2s ease, opacity 0.2s ease';
+      sheet.style.transform = 'translate3d(0, 100%, 0)';
+      sheet.style.opacity = '0';
+      setTimeout(() => closeModalSmooth(), 160);
+    } else {
+      sheet.style.transition = 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)';
+      sheet.style.transform = '';
+    }
+  };
+  document.addEventListener('pointerup', endDmDrag);
+  document.addEventListener('pointercancel', endDmDrag);
+
+  // 2e. Interactive drag/scrub tooltip on Expanded Muscle Analytics chart
+  let chartScrubbing = false;
+  const scrubChartAt = (clientX, clientY) => {
+    const svg = $('#dm-expanded-svg');
+    const pts = window.__dmChartPts;
+    if (!svg || !pts || !pts.length || !ui.detail || ui.detail.type !== 'muscle-chart') return;
+    const r = svg.getBoundingClientRect();
+    if (!r.width) return;
+    const vx = ((clientX - r.left) / r.width) * 340;
+    const vy = ((clientY - r.top) / r.height) * 220;
+    let best = null;
+    let bestD = Infinity;
+    pts.forEach((p) => {
+      const dist = Math.hypot(p.x - vx, (p.y - vy) * 0.45);
+      if (dist < bestD) { bestD = dist; best = p; }
+    });
+    if (best && (!ui.detail.tip || ui.detail.tip.ex !== best.ex || ui.detail.tip.date !== best.date)) {
+      ui.detail.tip = { ex: best.ex, date: best.date };
+      const tipEl = $('#dm-chart-tip');
+      const u = unitLabel();
+      const activeMode = ui.detail.mode || ui.chartMode || '1rm';
+      const valStr = activeMode === 'pct'
+        ? `${best.val > 0 ? '+' : ''}${Math.round(best.val * 10) / 10}%`
+        : `${Math.round(best.val * 10) / 10} ${u}`;
+      if (tipEl) {
+        tipEl.innerHTML = `
+          <div class="row" style="margin-bottom:2px">
+            <span style="display:flex;align-items:center;gap:6px;min-width:0">
+              <span class="legend-dot" style="background:${best.color}"></span>
+              <b style="text-transform:capitalize;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(best.ex)}</b>
+            </span>
+            <span class="num muted fixed" style="font-size:11px">${esc(best.date)}</span>
+          </div>
+          <div class="num muted" style="font-size:12px">
+            <b style="color:var(--text)">${valStr}</b> · Best Set: <b>${best.topWDisp} ${u} × ${best.topReps}</b>
+          </div>
+        `;
+      }
+    }
+  };
+  document.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('#dm-chart-scrub')) {
+      chartScrubbing = true;
+      scrubChartAt(e.clientX, e.clientY);
+    }
+  });
+  document.addEventListener('pointermove', (e) => {
+    if (chartScrubbing) scrubChartAt(e.clientX, e.clientY);
+  });
+  document.addEventListener('pointerup', () => { chartScrubbing = false; });
+  document.addEventListener('pointercancel', () => { chartScrubbing = false; });
+
+  // 2f. Long-press on split pill opens Split Blueprint modal
+  let splitPressTimer = null;
+  document.addEventListener('pointerdown', (e) => {
+    const pill = e.target.closest('.pill-bar[data-glide-id="split-day"] .pill[data-sd]');
+    if (!pill || !pill.dataset.sd) return;
+    clearTimeout(splitPressTimer);
+    splitPressTimer = setTimeout(() => {
+      motion.skipClickUntil = Date.now() + 350;
+      haptic(14);
+      openDetailModal({ type: 'split-blueprint', sd: pill.dataset.sd });
+    }, 520);
+  });
+  const cancelSplitPress = () => { clearTimeout(splitPressTimer); splitPressTimer = null; };
+  document.addEventListener('pointerup', cancelSplitPress);
+  document.addEventListener('pointercancel', cancelSplitPress);
+  document.addEventListener('pointermove', cancelSplitPress);
 
   // 3. Hold-to-confirm on destructive buttons ([data-hold])
   let holdTimer = null;
