@@ -385,12 +385,15 @@ textarea {
 
 .pill {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   box-sizing: border-box;
   padding: 8px 15px;
   border-radius: var(--radius-pill);
   font-size: 13px;
   font-weight: 700;
-  line-height: 1.3;
+  line-height: 1.25;
   background: var(--surface);
   border: 0;
   box-shadow: var(--control-shadow);
@@ -925,7 +928,7 @@ nav#nav button.dock-circle-btn.active {
   border-radius: 999px;
   font-weight: 700;
   font-size: 13px;
-  z-index: 20;
+  z-index: 50;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
 }
 
@@ -1454,11 +1457,14 @@ svg text {
 .legend-pill {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  padding: 5px 10px;
+  min-height: 30px;
+  padding: 6px 11px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.25;
   background: var(--surface-elevated);
   border: 1px solid var(--border);
   color: var(--text);
@@ -3512,6 +3518,10 @@ body.modal-open {
   gap: 12px;
 }
 
+.detail-body > * {
+  flex-shrink: 0;
+}
+
 .detail-section {
   background: var(--surface-elevated);
   border-radius: 18px;
@@ -3610,11 +3620,13 @@ body.modal-open {
 /* Segmented pills inside modals (zero glide collision!) */
 .dm-pill-row {
   display: flex;
+  flex: none;
   flex-wrap: nowrap;
+  align-items: center;
   gap: 6px;
   overflow-x: auto;
   scrollbar-width: none;
-  padding-bottom: 2px;
+  padding: 2px 0 4px;
 }
 
 .dm-pill-row::-webkit-scrollbar {
@@ -3623,18 +3635,24 @@ body.modal-open {
 
 .dm-pill-row.wrap {
   flex-wrap: wrap;
+  overflow-x: visible;
 }
 
 .dm-pill {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   box-sizing: border-box;
-  padding: 6px 11px;
+  min-height: 32px;
+  padding: 7px 13px;
   border-radius: 9999px;
   border: 0;
   background: var(--surface);
   color: var(--muted);
   font-size: 12px;
   font-weight: 700;
+  line-height: 1.25;
   box-shadow: var(--control-shadow);
   white-space: nowrap;
   transition: background-color 0.16s ease, color 0.16s ease, transform 0.14s var(--ease-spring);
@@ -4284,6 +4302,506 @@ button.dm-list-row:active {
 .hero-info-btn:active {
   color: var(--accent);
   transform: scale(0.92);
+}
+
+/* =========================================================
+   Interactive Hero Card Zones & 4 Companion Bottom Sheets
+   ========================================================= */
+
+.hero-card-tap {
+  cursor: pointer;
+  transition: transform 0.16s var(--ease-spring), box-shadow 0.2s ease;
+}
+
+.hero-card-tap:active {
+  transform: scale(0.985);
+}
+
+.hero-zone-tap {
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  box-shadow: none;
+  transition: transform 0.14s var(--ease-spring), background-color 0.18s ease, opacity 0.18s ease;
+}
+
+.hero-zone-tap:active {
+  transform: scale(0.96);
+}
+
+.hero-card-tap:has(.hero-zone-tap:active),
+.hero-card-tap:has(.hero-btn-group button:active),
+.hero-card-tap:has(.hero-date-input:active),
+.hero-card-tap:has(.hero-info-btn:active) {
+  transform: none;
+}
+
+.hero-tap-cue {
+  font-size: 12px;
+  color: var(--muted);
+  opacity: 0.42;
+  flex: none;
+  margin-left: 2px;
+  line-height: 1;
+}
+
+.hero-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: var(--surface-elevated);
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.hero-meta-chip.is-mode {
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent);
+}
+
+.hero-ring-wrap.hero-zone-tap {
+  border-radius: 9999px;
+  display: grid;
+  place-items: center;
+  position: relative;
+}
+
+.hero-ring-wrap.hero-zone-tap:active {
+  transform: scale(0.94);
+}
+
+.hero-zone-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 17px;
+  height: 17px;
+  border-radius: 9999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.hero-timer.hero-zone-tap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 6px;
+  margin: -3px -6px;
+  border-radius: 10px;
+}
+
+.hero-timer.hero-zone-tap:active {
+  background: rgba(var(--accent-rgb), 0.12);
+}
+
+.hero-sets-meta.hero-zone-tap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+:root.light .hero-sets-meta.hero-zone-tap {
+  background: rgba(15, 18, 23, 0.05);
+}
+
+.hero-sets-meta.hero-zone-tap:active {
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--text);
+}
+
+.hero-zone-chevron {
+  font-size: 10px;
+  opacity: 0.5;
+  line-height: 1;
+}
+
+.hero-segments.hero-zone-tap {
+  display: flex;
+  gap: 4px;
+  margin-top: 12px;
+  padding: 6px 0 2px;
+  margin-bottom: -2px;
+  border-radius: 9999px;
+}
+
+.hero-segments.hero-zone-tap:active {
+  transform: scale(0.985);
+}
+
+/* Zone A: Session Breakdown Sheet */
+.hero-bd-top {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.hero-bd-ring {
+  position: relative;
+  width: 74px;
+  height: 74px;
+  flex: none;
+}
+
+.hero-bd-ring svg {
+  width: 74px;
+  height: 74px;
+  transform: rotate(-90deg);
+}
+
+.hero-bd-summary {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hero-bd-status-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hero-bd-sets {
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.hero-bd-sets .muted {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.hero-ex-checklist {
+  display: flex;
+  flex-direction: column;
+}
+
+.hero-jump-row {
+  gap: 10px;
+}
+
+.hero-jump-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.hero-jump-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ex-card.is-jump-highlight {
+  animation: heroJumpPulse 0.85s ease both;
+}
+
+@keyframes heroJumpPulse {
+  0% { box-shadow: 0 0 0 0 rgba(var(--accent-rgb), 0.55); }
+  50% { box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.45); }
+  100% { box-shadow: var(--card-shadow); }
+}
+
+/* Zone B: Session Details Sheet */
+.hero-rpe-helper {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--accent);
+  opacity: 1;
+}
+
+.hero-rpe-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (min-width: 420px) {
+  .hero-rpe-grid {
+    grid-template-columns: repeat(10, minmax(0, 1fr));
+    gap: 5px;
+  }
+}
+
+.hero-rpe-pill {
+  padding: 7px 0;
+  font-size: 12px;
+}
+
+.hero-notes-area {
+  width: 100%;
+  resize: vertical;
+  min-height: 76px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.hero-notes-area:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.hero-action-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hero-inline-panel {
+  padding: 10px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+}
+
+/* Zone C: Timer & Rest Controls Sheet */
+.hero-clock-card {
+  text-align: center;
+}
+
+.hero-clock-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.hero-clock-display {
+  font-size: 38px;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+  margin-top: 6px;
+  color: var(--text);
+}
+
+.hero-hms-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.hero-hms-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: center;
+}
+
+.hero-hms-col > span {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.hero-hms-col .dm-stepper {
+  width: 100%;
+  padding: 3px;
+  gap: 2px;
+}
+
+.hero-hms-col .dm-stepper button {
+  width: 26px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  font-size: 14px;
+}
+
+.hero-hms-col .dm-stepper input {
+  width: 100%;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--text);
+  -moz-appearance: textfield;
+}
+
+.hero-hms-col .dm-stepper input::-webkit-outer-spin-button,
+.hero-hms-col .dm-stepper input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.hero-rest-active {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid rgba(var(--accent-rgb), 0.28);
+}
+
+.hero-rest-active[hidden] {
+  display: none;
+}
+
+.hero-rest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.hero-rest-clock {
+  font-size: 22px;
+  font-weight: 800;
+  color: var(--accent);
+}
+
+.hero-rest-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.hero-rest-controls button {
+  padding: 7px 4px;
+  font-size: 12px;
+}
+
+.hero-toggle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.hero-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  box-shadow: none;
+}
+
+.hero-switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  border-radius: 9999px;
+  background: rgba(128, 128, 140, 0.35);
+  flex: none;
+  transition: background-color 0.2s ease;
+}
+
+.hero-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  transition: transform 0.2s var(--ease-spring);
+}
+
+.hero-switch.is-on {
+  background: var(--accent);
+}
+
+.hero-switch.is-on::after {
+  transform: translateX(16px);
+  background: var(--accent-contrast);
+}
+
+/* Zone D: Quick Set Manager Sheet */
+.hero-set-mgr-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.hero-set-mgr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.hero-set-mgr-row:first-child {
+  padding-top: 2px;
+}
+
+.hero-set-mgr-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.hero-set-stepper {
+  gap: 4px;
+}
+
+.hero-set-stepper button {
+  width: 32px;
+  height: 32px;
+  font-size: 16px;
+  padding: 0;
+}
+
+.hero-set-stepper span {
+  min-width: 22px;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 800;
+}
+
+/* Ensure detail modal & summary backdrop sit cleanly above dock nav & floating macro pill */
+.modal-backdrop.is-detail {
+  z-index: 40;
 }
 
 /* Respect Reduced Motion */

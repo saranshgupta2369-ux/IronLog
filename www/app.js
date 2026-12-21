@@ -206,7 +206,7 @@ const DEFAULT_DETAIL_PREFS = { weeklyGoal: 1, muscleTargets: {} };
 function loadDetailPrefs() {
   try {
     const raw = localStorage.getItem(DETAIL_PREFS_KEY);
-    if (!raw) return { weeklyGoal: 1, muscleTargets: {}, proteinEntries: {}, compactPill: false, hidePillOnScroll: false };
+    if (!raw) return { weeklyGoal: 1, muscleTargets: {}, proteinEntries: {}, compactPill: false, hidePillOnScroll: false, autoRestOnComplete: true, restAlertEnabled: true };
     const parsed = JSON.parse(raw);
     const goal = Math.min(7, Math.max(1, Math.round(Number(parsed?.weeklyGoal) || 1)));
     const targets = {};
@@ -223,10 +223,12 @@ function loadDetailPrefs() {
       muscleTargets: targets,
       proteinEntries: entries,
       compactPill: Boolean(parsed?.compactPill),
-      hidePillOnScroll: Boolean(parsed?.hidePillOnScroll)
+      hidePillOnScroll: Boolean(parsed?.hidePillOnScroll),
+      autoRestOnComplete: parsed?.autoRestOnComplete !== false,
+      restAlertEnabled: parsed?.restAlertEnabled !== false
     };
   } catch {
-    return { weeklyGoal: 1, muscleTargets: {}, proteinEntries: {}, compactPill: false, hidePillOnScroll: false };
+    return { weeklyGoal: 1, muscleTargets: {}, proteinEntries: {}, compactPill: false, hidePillOnScroll: false, autoRestOnComplete: true, restAlertEnabled: true };
   }
 }
 
@@ -414,6 +416,21 @@ function openDetailModal(spec) {
   render();
 }
 
+function openSummaryModal(date, triggerEl = null) {
+  if (triggerEl) recordModalOrigin(triggerEl);
+  ui.summaryData = buildWorkoutSummary(date);
+  ui.modal = 'summary';
+  document.documentElement.classList.add('modal-open');
+  document.body.classList.add('modal-open');
+  try {
+    if (!history.state?.ironlogDetail) {
+      history.pushState({ ironlogDetail: true }, '');
+    }
+  } catch {
+    // Ignore history API errors in restricted WebViews
+  }
+}
+
 function unlockModalScroll() {
   document.documentElement.classList.remove('modal-open');
   document.body.classList.remove('modal-open');
@@ -574,6 +591,25 @@ const getMuscle = (exName) => getExDef(exName).m || '';
 const getExKind = (exName) => getExDef(exName).kind || 'weighted';
 const getExRest = (exName) => getExDef(exName).restSec || state.restSeconds || 90;
 
+const SESSION_MODES = [
+  { id: 'normal', label: 'Normal' },
+  { id: 'deload', label: 'Deload' },
+  { id: 'recovery', label: 'Light / Recovery' }
+];
+const SESSION_TAGS = ['PR Day', 'Heavy', 'Fast', 'Pump', 'Low Energy', 'Home Gym'];
+const SESSION_RPE_LABELS = {
+  1: 'Very Easy',
+  2: 'Easy',
+  3: 'Moderate',
+  4: 'Somewhat Easy',
+  5: 'Steady',
+  6: 'Challenging',
+  7: 'Hard',
+  8: 'Very Hard',
+  9: 'Near Max',
+  10: 'All Out'
+};
+
 const formatDur = (sec) => {
   const s = Math.max(0, Math.floor(sec || 0));
   const h = Math.floor(s / 3600);
@@ -582,6 +618,190 @@ const formatDur = (sec) => {
   if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 };
+
+const formatDurHMS = (sec) => {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+};
+
+const formatPace = (sec) => {
+  const s = Math.max(0, Math.round(sec || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m ${String(rem).padStart(2, '0')}s`;
+};
+
+function getDefaultSplitTitle(date, list) {
+  if (ui.splitDay) {
+    const [si, di] = ui.splitDay.split(':').map(Number);
+    const d = state.sp[si]?.days?.[di];
+    if (d?.n) return d.n;
+  }
+  const activeList = list || getOrderedWorkoutList(date);
+  return activeList.length ? 'Free Session' : 'Ready to Train';
+}
+
+function getEffectiveSessionTitle(date, list) {
+  const custom = state.sessions?.[date]?.title;
+  if (typeof custom === 'string' && custom.trim()) return custom.trim();
+  return getDefaultSplitTitle(date, list);
+}
+
+function hasSessionMeta(sess) {
+  if (!sess || typeof sess !== 'object') return false;
+  return Boolean(
+    (typeof sess.title === 'string' && sess.title.trim()) ||
+    (sess.mode && sess.mode !== 'normal') ||
+    (sess.rpe != null) ||
+    (Array.isArray(sess.tags) && sess.tags.length > 0) ||
+    (typeof sess.notes === 'string' && sess.notes.trim())
+  );
+}
+
+function setSessionDurationExact(date, newSec) {
+  state.sessions = state.sessions || {};
+  const clamped = Math.max(0, Math.min(24 * 3600, Math.round(newSec || 0)));
+  const sess = { ...(state.sessions[date] || {}) };
+  sess.durationSec = clamped;
+  if (sess.activeStart) {
+    sess.activeStart = Date.now();
+  }
+  state.sessions[date] = sess;
+  if (ui.summaryData && ui.summaryData.date === date) {
+    ui.summaryData.durationSec = clamped;
+  }
+}
+
+function resetSessionTimerOnly(date) {
+  const sess = state.sessions?.[date];
+  if (!sess) return;
+  const next = { ...sess };
+  delete next.activeStart;
+  delete next.durationSec;
+  delete next.startedAt;
+  if (hasSessionMeta(next)) {
+    state.sessions[date] = next;
+  } else {
+    delete state.sessions[date];
+  }
+  if (ui.summaryData && ui.summaryData.date === date) {
+    ui.summaryData.durationSec = 0;
+  }
+}
+
+function getHeroSessionBreakdown(date, list) {
+  const activeList = list || getOrderedWorkoutList(date);
+  let workingPlanned = 0;
+  let workingDone = 0;
+  let warmupPlanned = 0;
+  let warmupDone = 0;
+  let totalPlanned = 0;
+  let totalDone = 0;
+  const muscleMap = {};
+  const u = unitLabel();
+
+  const exercises = activeList.map((exName) => {
+    const log = state.logs.find((l) => l.d === date && l.ex === exName);
+    const sets = log?.sets || [];
+    const kind = getExKind(exName);
+    const muscle = getMuscle(exName) || 'Custom';
+    const count = sets.length;
+    const done = sets.filter((s) => s.done).length;
+    totalPlanned += count;
+    totalDone += done;
+
+    let exWorkPlan = 0;
+    let exWorkDone = 0;
+    let bestSetLabel = '—';
+    let bestScore = -1;
+
+    sets.forEach((s) => {
+      if (isWarmupSet(s)) {
+        warmupPlanned += 1;
+        if (s.done) warmupDone += 1;
+      } else {
+        exWorkPlan += 1;
+        workingPlanned += 1;
+        if (s.done) {
+          exWorkDone += 1;
+          workingDone += 1;
+        }
+      }
+      if (s.done) {
+        if (kind === 'timed') {
+          const sec = Number(s.sec ?? s.r ?? 0);
+          if (sec > bestScore) {
+            bestScore = sec;
+            bestSetLabel = s.w > 0 ? `${toDisplayWeight(s.w)} ${u} × ${sec}s` : `${sec}s`;
+          }
+        } else if (kind === 'bodyweight') {
+          const w = Number(s.w) || 0;
+          const r = Number(s.r) || 0;
+          const score = w * 100 + r;
+          if (score > bestScore) {
+            bestScore = score;
+            bestSetLabel = w > 0 ? `BW+${toDisplayWeight(w)} ${u} × ${r}` : `BW × ${r}`;
+          }
+        } else {
+          const w = Number(s.w) || 0;
+          const r = Number(s.r) || 0;
+          const est = w * (1 + r / 30);
+          if (est > bestScore || (est === bestScore && w > 0)) {
+            bestScore = est;
+            bestSetLabel = `${toDisplayWeight(w)} ${u} × ${r}`;
+          }
+        }
+      }
+    });
+
+    const contribSets = exWorkDone > 0 ? exWorkDone : exWorkPlan;
+    if (contribSets > 0) {
+      muscleMap[muscle] = (muscleMap[muscle] || 0) + contribSets;
+    }
+
+    return {
+      exName,
+      muscle,
+      kind,
+      count,
+      done,
+      isAllDone: count > 0 && done === count,
+      workingPlanned: exWorkPlan,
+      workingDone: exWorkDone,
+      bestSetLabel
+    };
+  });
+
+  const basisSets = Object.values(muscleMap).reduce((sum, n) => sum + n, 0);
+  const muscleBreakdown = Object.entries(muscleMap)
+    .map(([muscle, sets]) => ({
+      muscle,
+      sets,
+      pct: basisSets > 0 ? Math.round((sets / basisSets) * 100) : 0
+    }))
+    .sort((a, b) => b.sets - a.sets);
+
+  const pct = totalPlanned > 0 ? Math.round((totalDone / totalPlanned) * 100) : 0;
+  const workingPct = workingPlanned > 0 ? Math.round((workingDone / workingPlanned) * 100) : 0;
+
+  return {
+    exercises,
+    muscleBreakdown,
+    totalPlanned,
+    totalDone,
+    remainingSets: Math.max(0, totalPlanned - totalDone),
+    workingPlanned,
+    workingDone,
+    workingRemaining: Math.max(0, workingPlanned - workingDone),
+    warmupPlanned,
+    warmupDone,
+    pct,
+    workingPct
+  };
+}
 
 const formatSetShort = (s, kind) => {
   if (kind === 'timed') {
@@ -659,7 +879,7 @@ function recordModalOrigin(el) {
 
 function closeModalSmooth(fromPopstate = false) {
   if (!ui.modal || motion.modalClosing) return;
-  const hadDetailHistory = ui.modal === 'detail' && !fromPopstate && Boolean(history.state?.ironlogDetail);
+  const hadDetailHistory = (ui.modal === 'detail' || ui.modal === 'summary') && !fromPopstate && Boolean(history.state?.ironlogDetail);
   const resetTransient = () => {
     ui.modal = null;
     ui.detail = null;
@@ -1215,10 +1435,46 @@ function playChime() {
   }
 }
 
+function updateLiveRestSheetDOM() {
+  const wrap = $('#dm-rest-active');
+  if (!wrap) return;
+  if (timer.remaining <= 0) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  const mins = String(Math.floor(timer.remaining / 60)).padStart(2, '0');
+  const secs = String(timer.remaining % 60).padStart(2, '0');
+  const timeEl = $('#dm-rest-time');
+  if (timeEl) timeEl.textContent = `${mins}:${secs}`;
+  const pauseBtn = $('#dm-rest-pause-btn');
+  if (pauseBtn) pauseBtn.textContent = timer.paused ? 'Resume' : 'Pause';
+  const barEl = $('#dm-rest-bar');
+  if (barEl) {
+    const pct = Math.max(0, Math.min(100, (timer.remaining / Math.max(1, timer.total)) * 100));
+    barEl.style.width = `${pct}%`;
+  }
+}
+
+function updateLiveTimerSheetDOM() {
+  if (ui.modal !== 'detail' || ui.detail?.type !== 'hero-timer') return;
+  const dt = ui.detail.date || ui.activeDate;
+  const elapsed = getSessionElapsedSec(dt);
+  const clockEl = $('#dm-hero-clock');
+  if (clockEl) clockEl.textContent = formatDurHMS(elapsed);
+  const paceEl = $('#dm-hero-pace');
+  if (paceEl) {
+    const bd = getHeroSessionBreakdown(dt);
+    const workCount = bd.workingDone || bd.workingPlanned;
+    paceEl.textContent = (elapsed > 0 && workCount > 0) ? `${formatPace(elapsed / workCount)} / set` : '—';
+  }
+}
+
 function updateRestUI() {
   const box = $('#rest-timer');
   if (timer.remaining <= 0) {
     box.hidden = true;
+    updateLiveRestSheetDOM();
     return;
   }
   box.hidden = false;
@@ -1228,6 +1484,7 @@ function updateRestUI() {
   $('#rt-pause-btn').textContent = timer.paused ? 'Resume' : 'Pause';
   const pct = Math.max(0, Math.min(100, (timer.remaining / Math.max(1, timer.total)) * 100));
   $('#rt-bar').style.width = `${pct}%`;
+  updateLiveRestSheetDOM();
 }
 
 function finishRestTimer(fromVisibleCatchup = false) {
@@ -1238,7 +1495,7 @@ function finishRestTimer(fromVisibleCatchup = false) {
   timer.paused = false;
   updateRestUI();
   cancelRestNotification();
-  if (!fromVisibleCatchup) {
+  if (!fromVisibleCatchup && detailPrefs.restAlertEnabled !== false) {
     playChime();
     if (navigator.vibrate) navigator.vibrate([250, 100, 250]);
   }
@@ -1271,6 +1528,9 @@ function startRest(seconds = state.restSeconds || 90) {
 // --- Workout Session Timing ---
 function ensureSessionStarted(date) {
   const sess = state.sessions[date] || {};
+  if (!sess.startedAt) {
+    sess.startedAt = Date.now();
+  }
   if (!sess.activeStart) {
     sess.activeStart = Date.now();
     state.sessions[date] = sess;
@@ -1331,6 +1591,7 @@ function syncSessionTicker() {
       if (ui.tab === 'workout') {
         const el = $('#session-elapsed');
         if (el) el.textContent = formatDur(getSessionElapsedSec(ui.activeDate));
+        updateLiveTimerSheetDOM();
       } else {
         const mini = $('#mini-bar-elapsed');
         if (mini) mini.textContent = formatDur(getSessionElapsedSec(today()));
@@ -1723,14 +1984,11 @@ function viewWorkout() {
   const elapsed = getSessionElapsedSec(date);
   const supMap = state.supersets?.[date] || {};
 
-  const splitTitle = (() => {
-    if (ui.splitDay) {
-      const [si, di] = ui.splitDay.split(':').map(Number);
-      const d = state.sp[si]?.days?.[di];
-      if (d?.n) return d.n;
-    }
-    return list.length ? 'Free Session' : 'Ready to Train';
-  })();
+  const splitTitle = getEffectiveSessionTitle(date, list);
+  const modeId = sess?.mode || 'normal';
+  const modeChipLabel = modeId === 'deload' ? 'Deload' : modeId === 'recovery' ? 'Recovery' : '';
+  const rpeBadge = sess?.rpe != null ? `RPE ${sess.rpe}` : '';
+  const tagCount = Array.isArray(sess?.tags) ? sess.tags.length : 0;
 
   let totalSets = 0;
   let doneSets = 0;
@@ -1754,23 +2012,27 @@ function viewWorkout() {
 
   return `
     ${daysSinceBackup > 14 ? '<div class="banner-warn">No backup in 2+ weeks. Export one from Settings.</div>' : ''}
-    <div class="workout-hero">
+    <div class="workout-hero hero-card-tap" data-action="open-hero-sheet" data-sheet="hero-details" role="button" tabindex="0" aria-label="Session details for ${esc(splitTitle)}">
       <div class="hero-top">
         <div class="hero-title-wrap">
           <div class="hero-kicker">
             ${isRunning ? '<span class="hero-live-dot" aria-hidden="true"></span>' : ''}
             <span>${isToday ? (isRunning ? 'Today · Active Session' : elapsed > 0 ? 'Today · Logged' : 'Today · Split') : 'Editing Past Day'}</span>
+            ${modeChipLabel ? `<span class="hero-meta-chip is-mode">${esc(modeChipLabel)}</span>` : ''}
+            ${rpeBadge ? `<span class="hero-meta-chip">${esc(rpeBadge)}</span>` : ''}
+            ${tagCount ? `<span class="hero-meta-chip">+${tagCount}</span>` : ''}
           </div>
           <div class="hero-split-row">
             <div class="hero-split-title">${esc(splitTitle)}</div>
+            <span class="hero-tap-cue" aria-hidden="true">✎</span>
             ${ui.splitDay ? `<button type="button" class="hero-info-btn" data-action="open-detail" data-detail="split-blueprint" data-sd="${esc(ui.splitDay)}" aria-label="Split Blueprint" title="Split Blueprint">ⓘ</button>` : ''}
           </div>
           <div class="hero-date-row">
             <span class="hero-date-text">${esc(prettyDate)}</span>
-            <input class="hero-date-input" type="date" data-change="active-date" value="${date}" max="${today()}" aria-label="Active workout date">
+            <input class="hero-date-input" type="date" data-change="active-date" value="${date}" max="${today()}" onclick="event.stopPropagation()" aria-label="Active workout date">
           </div>
         </div>
-        <div class="hero-ring-wrap" aria-label="Workout completion ${workoutPct} percent">
+        <button type="button" class="hero-ring-wrap hero-zone-tap" data-action="open-hero-sheet" data-sheet="hero-breakdown" aria-label="Session breakdown: ${workoutPct}% done">
           <svg class="hero-ring-svg" viewBox="0 0 66 66">
             <circle class="hero-ring-track" cx="33" cy="33" r="${ringR}"/>
             <circle class="hero-ring-fill" id="hero-ring-fill" cx="33" cy="33" r="${ringR}" stroke-dasharray="${ringCirc.toFixed(2)}" style="stroke-dashoffset:${startOffset.toFixed(2)}px" data-target-offset="${targetOffset.toFixed(2)}"/>
@@ -1779,13 +2041,20 @@ function viewWorkout() {
             <span class="hero-pct ${heroBumped ? 'is-bumped' : ''}">${workoutPct}%</span>
             <span class="hero-pct-sub">Done</span>
           </div>
-        </div>
+          <span class="hero-zone-dot" aria-hidden="true">›</span>
+        </button>
       </div>
 
       <div class="hero-controls">
         <div class="hero-timer-block">
-          <span id="session-elapsed" class="hero-timer">${formatDur(elapsed)}</span>
-          <span class="hero-sets-meta">${doneSets}/${totalSets} sets</span>
+          <button type="button" class="hero-timer hero-zone-tap" data-action="open-hero-sheet" data-sheet="hero-timer" aria-label="Open timer and rest controls">
+            <span id="session-elapsed">${formatDur(elapsed)}</span>
+            <span class="hero-zone-chevron" aria-hidden="true">▾</span>
+          </button>
+          <button type="button" class="hero-sets-meta hero-zone-tap" data-action="open-hero-sheet" data-sheet="hero-sets" aria-label="Open quick set manager">
+            <span>${doneSets}/${totalSets} sets</span>
+            <span class="hero-zone-chevron" aria-hidden="true">›</span>
+          </button>
         </div>
         <div class="hero-btn-group">
           ${isRunning
@@ -1798,7 +2067,7 @@ function viewWorkout() {
         </div>
       </div>
 
-      <div class="hero-segments" aria-hidden="true">
+      <div class="hero-segments hero-zone-tap" role="button" tabindex="0" data-action="open-hero-sheet" data-sheet="hero-sets" aria-label="Manage sets progress">
         ${exProgress.length
           ? exProgress.map(({ exName, pct }) => {
               const prevSeg = motion.lastSegPcts?.[exName] != null ? motion.lastSegPcts[exName] : pct;
@@ -3149,10 +3418,388 @@ function renderExpandedChartSection(d, groupData, activeMode, timeframe, hiddenS
   };
 }
 
+function renderHeroBreakdownSheet(d) {
+  const date = d.date || ui.activeDate;
+  const list = getOrderedWorkoutList(date);
+  const bd = getHeroSessionBreakdown(date, list);
+  const sess = state.sessions?.[date];
+  const isRunning = Boolean(sess?.activeStart);
+  const elapsed = getSessionElapsedSec(date);
+  const title = getEffectiveSessionTitle(date, list);
+
+  const statusLabel = bd.totalPlanned > 0 && bd.totalDone === bd.totalPlanned
+    ? 'Completed'
+    : isRunning
+      ? 'In Progress'
+      : (elapsed > 0 || bd.totalDone > 0)
+        ? 'Logged'
+        : 'Planned';
+  const statusCls = statusLabel === 'Completed'
+    ? 'is-optimal'
+    : statusLabel === 'In Progress'
+      ? 'is-trained'
+      : 'is-rest';
+
+  const ringR = 30;
+  const ringCirc = 2 * Math.PI * ringR;
+  const offset = ringCirc * (1 - bd.pct / 100);
+  const maxMuscleSets = Math.max(1, ...bd.muscleBreakdown.map((m) => m.sets));
+
+  const body = `
+    <div class="detail-section hero-bd-top">
+      <div class="hero-bd-ring">
+        <svg viewBox="0 0 74 74" aria-hidden="true">
+          <circle class="hero-ring-track" cx="37" cy="37" r="${ringR}"/>
+          <circle class="hero-ring-fill" cx="37" cy="37" r="${ringR}" stroke-dasharray="${ringCirc.toFixed(2)}" style="stroke-dashoffset:${offset.toFixed(2)}px;transition:none"/>
+        </svg>
+        <div class="hero-ring-center">
+          <span class="hero-pct">${bd.pct}%</span>
+        </div>
+      </div>
+      <div class="hero-bd-summary">
+        <div class="hero-bd-status-row">
+          <span class="dm-status-badge ${statusCls}">${statusLabel}</span>
+        </div>
+        <div class="hero-bd-sets num"><b>${bd.workingDone}</b> / ${bd.workingPlanned} <span class="muted">working sets</span></div>
+        ${bd.warmupPlanned > 0 ? `<div class="muted" style="font-size:12px">+ ${bd.warmupDone}/${bd.warmupPlanned} warm-up sets</div>` : `<div class="muted" style="font-size:12px">${bd.exercises.length} exercise${bd.exercises.length === 1 ? '' : 's'} in session</div>`}
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Muscle Groups Hit Today</div>
+      ${bd.muscleBreakdown.length ? bd.muscleBreakdown.map((m) => `
+        <div class="dm-dist-row">
+          <div class="dm-dist-top">
+            <span>${esc(m.muscle)}</span>
+            <span class="num muted">${m.sets} set${m.sets === 1 ? '' : 's'} · ${m.pct}%</span>
+          </div>
+          <div class="dm-track">
+            <div class="dm-track-fill" style="width:${Math.max(6, Math.round((m.sets / maxMuscleSets) * 100))}%"></div>
+          </div>
+        </div>
+      `).join('') : '<div class="muted" style="font-size:13px">Add sets to see today\'s muscle group distribution.</div>'}
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Exercise Jump Checklist</div>
+      ${bd.exercises.length ? `
+        <div class="hero-ex-checklist">
+          ${bd.exercises.map((ex) => `
+            <button type="button" class="dm-list-row hero-jump-row" data-action="hero-jump-ex" data-ex="${esc(ex.exName)}">
+              <div class="dm-row-main">
+                <div class="dm-row-title">${esc(ex.exName)}</div>
+                <div class="dm-row-meta hero-jump-meta">
+                  ${musclePillHtml(ex.muscle)}
+                  ${ex.bestSetLabel !== '—' ? `<span class="num">Best: ${esc(ex.bestSetLabel)}</span>` : '<span class="muted">No completed sets</span>'}
+                </div>
+              </div>
+              <div class="hero-jump-right fixed">
+                <span class="ex-badge ${ex.count ? 'has-sets' : ''} ${ex.isAllDone ? 'all-done' : ''}">${ex.isAllDone ? '✓ ' : ''}${ex.done}/${ex.count}</span>
+                <span class="drill-hint" aria-hidden="true">›</span>
+              </div>
+            </button>
+          `).join('')}
+        </div>
+      ` : '<div class="muted" style="font-size:13px">No exercises in this session yet.</div>'}
+    </div>
+
+    <button type="button" class="ghost" data-action="hero-view-summary" style="width:100%">View Full Summary</button>
+  `;
+  return renderDetailModalShell('Session Breakdown', `${esc(date)} · ${esc(title)}`, body);
+}
+
+function renderHeroDetailsSheet(d) {
+  const date = d.date || ui.activeDate;
+  const list = getOrderedWorkoutList(date);
+  const sess = state.sessions?.[date] || {};
+  const defaultTitle = getDefaultSplitTitle(date, list);
+  const currentTitle = sess.title != null ? sess.title : defaultTitle;
+  const activeMode = sess.mode || 'normal';
+  const activeRpe = sess.rpe ?? null;
+  const activeTags = Array.isArray(sess.tags) ? sess.tags : [];
+  const u = unitLabel();
+  const bwLog = (state.bodyLogs || []).find((b) => b.d === date);
+  const bwVal = bwLog?.weightKg != null ? toDisplayWeight(bwLog.weightKg) : '';
+  const modeMeta = SESSION_MODES.find((m) => m.id === activeMode) || SESSION_MODES[0];
+
+  const body = `
+    <div class="detail-section">
+      <div class="detail-section-title">Session Title</div>
+      <input id="hero-title-input" type="text" maxlength="60" placeholder="${esc(defaultTitle)}" value="${esc(currentTitle)}">
+      <div class="row" style="justify-content:space-between;margin-top:8px">
+        <span class="muted" style="font-size:11px">Default: ${esc(defaultTitle)}</span>
+        <button type="button" class="ghost xs fixed" data-action="hero-reset-title">Reset to Split Name</button>
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Workout Mode</div>
+      <div class="dm-pill-row wrap">
+        ${SESSION_MODES.map((m) => `
+          <button type="button" class="dm-pill ${activeMode === m.id ? 'active' : ''}" data-action="hero-set-mode" data-mode="${m.id}">${esc(m.label)}</button>
+        `).join('')}
+      </div>
+
+      <div class="detail-section-title" style="margin-top:14px;display:flex;justify-content:space-between;align-items:center">
+        <span>Session RPE</span>
+        <span class="hero-rpe-helper" id="hero-rpe-helper">${activeRpe != null ? `${activeRpe} — ${SESSION_RPE_LABELS[activeRpe] || ''}` : 'Tap 1–10'}</span>
+      </div>
+      <div class="hero-rpe-grid">
+        ${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => `
+          <button type="button" class="dm-goal-btn hero-rpe-pill ${activeRpe === n ? 'active' : ''}" data-action="hero-set-rpe" data-rpe="${n}">${n}</button>
+        `).join('')}
+      </div>
+
+      <div class="detail-section-title" style="margin-top:14px">Session Tags</div>
+      <div class="dm-pill-row wrap">
+        ${SESSION_TAGS.map((tag) => `
+          <button type="button" class="dm-pill ${activeTags.includes(tag) ? 'active' : ''}" data-action="hero-toggle-tag" data-tag="${esc(tag)}">${esc(tag)}</button>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Body Weight (${u}) · Optional</div>
+      <div class="row">
+        <input id="hero-bw-input" type="number" inputmode="decimal" step="0.1" min="0" placeholder="Today's weight (${u})" value="${bwVal === '' ? '' : esc(bwVal)}">
+        <span class="muted fixed" style="font-size:12px" id="hero-bw-status">${bwVal !== '' ? 'Saved ✓' : u}</span>
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div class="detail-section-title" style="margin:0">Session Notes</div>
+        <span class="muted" style="font-size:11px" id="hero-notes-status">Auto-saved</span>
+      </div>
+      <textarea id="hero-notes-input" class="hero-notes-area" rows="3" placeholder="Sleep, energy, joint feel, cues...">${esc(sess.notes || '')}</textarea>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Quick Actions</div>
+      <div class="hero-action-stack">
+        <button type="button" class="ghost" data-action="hero-toggle-save-split" style="width:100%">Save as Custom Split</button>
+        ${d.savingSplit ? `
+          <div class="hero-inline-panel">
+            <input id="hero-new-split-name" type="text" maxlength="50" placeholder="Split template name" value="${esc(d.newSplitName ?? getEffectiveSessionTitle(date, list))}">
+            <div class="row" style="margin-top:8px">
+              <button type="button" class="ghost sm" data-action="hero-toggle-save-split">Cancel</button>
+              <button type="button" class="primary sm" data-action="hero-confirm-save-split">Save Split</button>
+            </div>
+          </div>
+        ` : ''}
+        <button type="button" class="ghost" data-action="hero-toggle-dup" style="width:100%">Duplicate to Another Date</button>
+        ${d.duplicating ? `
+          <div class="hero-inline-panel">
+            <label class="muted" style="font-size:11px;display:block;margin-bottom:4px">Target date</label>
+            <input id="hero-dup-date" type="date" value="${esc(d.dupDate || shiftDays(date, 1))}">
+            <div class="row" style="margin-top:8px">
+              <button type="button" class="ghost sm" data-action="hero-toggle-dup">Cancel</button>
+              <button type="button" class="primary sm" data-action="hero-confirm-dup">Copy Exercises</button>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    </div>
+  `;
+  return renderDetailModalShell('Session Details', `${esc(date)} · ${esc(modeMeta.label)}`, body);
+}
+
+function renderHeroTimerSheet(d) {
+  const date = d.date || ui.activeDate;
+  const sess = state.sessions?.[date] || {};
+  const isRunning = Boolean(sess.activeStart);
+  const elapsed = getSessionElapsedSec(date);
+  const hh = Math.floor(elapsed / 3600);
+  const mm = Math.floor((elapsed % 3600) / 60);
+  const ss = elapsed % 60;
+  const bd = getHeroSessionBreakdown(date);
+  const workCount = bd.workingDone || bd.workingPlanned;
+  const avgPace = (elapsed > 0 && workCount > 0) ? `${formatPace(elapsed / workCount)} / set` : '—';
+  const startLabel = sess.startedAt
+    ? new Date(sess.startedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : '—';
+  const rtActive = timer.remaining > 0;
+  const rtMins = String(Math.floor(Math.max(0, timer.remaining) / 60)).padStart(2, '0');
+  const rtSecs = String(Math.max(0, timer.remaining) % 60).padStart(2, '0');
+  const rtPct = rtActive ? Math.max(0, Math.min(100, (timer.remaining / Math.max(1, timer.total)) * 100)) : 0;
+  const statusText = isRunning ? 'Running' : elapsed > 0 ? 'Paused' : 'Not Started';
+
+  const body = `
+    <div class="detail-section hero-clock-card">
+      <div class="hero-clock-status">
+        ${isRunning ? '<span class="hero-live-dot" aria-hidden="true"></span>' : ''}
+        <span>${statusText}</span>
+      </div>
+      <div id="dm-hero-clock" class="hero-clock-display num">${formatDurHMS(elapsed)}</div>
+      <div class="row" style="margin-top:10px">
+        <button type="button" class="primary" data-action="hero-timer-toggle">${isRunning ? 'Pause' : elapsed > 0 ? 'Resume' : 'Start'}</button>
+        <button type="button" class="danger fixed" data-action="hero-timer-reset">Reset</button>
+      </div>
+    </div>
+
+    <div class="dm-kpi-grid cols-2">
+      <div class="dm-kpi">
+        <div class="dm-kpi-label">Start Time</div>
+        <div class="dm-kpi-val" style="font-size:16px">${esc(startLabel)}</div>
+        <div class="dm-kpi-sub">${sess.startedAt ? 'tracked' : 'not started'}</div>
+      </div>
+      <div class="dm-kpi">
+        <div class="dm-kpi-label">Avg Pace</div>
+        <div class="dm-kpi-val" id="dm-hero-pace" style="font-size:15px">${esc(avgPace)}</div>
+        <div class="dm-kpi-sub">${workCount} working set${workCount === 1 ? '' : 's'}</div>
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Quick Duration Adjusters</div>
+      <div class="hero-hms-grid">
+        <div class="hero-hms-col">
+          <span class="muted">Hours</span>
+          <div class="dm-stepper">
+            <button type="button" data-action="hero-dur-delta" data-delta="-3600">−</button>
+            <input id="hero-dur-h" type="number" inputmode="numeric" min="0" max="23" value="${hh}" aria-label="Hours">
+            <button type="button" data-action="hero-dur-delta" data-delta="3600">+</button>
+          </div>
+        </div>
+        <div class="hero-hms-col">
+          <span class="muted">Min</span>
+          <div class="dm-stepper">
+            <button type="button" data-action="hero-dur-delta" data-delta="-60">−</button>
+            <input id="hero-dur-m" type="number" inputmode="numeric" min="0" max="59" value="${mm}" aria-label="Minutes">
+            <button type="button" data-action="hero-dur-delta" data-delta="60">+</button>
+          </div>
+        </div>
+        <div class="hero-hms-col">
+          <span class="muted">Sec</span>
+          <div class="dm-stepper">
+            <button type="button" data-action="hero-dur-delta" data-delta="-15">−</button>
+            <input id="hero-dur-s" type="number" inputmode="numeric" min="0" max="59" value="${ss}" aria-label="Seconds">
+            <button type="button" data-action="hero-dur-delta" data-delta="15">+</button>
+          </div>
+        </div>
+      </div>
+      <div class="dm-quick-chips" style="margin-top:10px">
+        ${[-600, -300, 300, 600].map((sec) => `
+          <button type="button" class="dm-quick-chip num" data-action="hero-dur-delta" data-delta="${sec}">${sec > 0 ? `+${sec / 60}m` : `${sec / 60}m`}</button>
+        `).join('')}
+      </div>
+      <div class="dm-pill-row wrap" style="margin-top:8px">
+        ${[30, 45, 60, 75, 90].map((m) => `
+          <button type="button" class="dm-pill num ${Math.round(elapsed / 60) === m ? 'active' : ''}" data-action="hero-dur-preset" data-mins="${m}">${m}m</button>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Integrated Rest Timer</div>
+      <div class="dm-quick-chips">
+        ${[{ s: 45, l: '45s' }, { s: 60, l: '60s' }, { s: 90, l: '90s' }, { s: 120, l: '2m' }, { s: 180, l: '3m' }].map((c) => `
+          <button type="button" class="dm-quick-chip num" data-action="hero-rest-start" data-sec="${c.s}">${c.l}</button>
+        `).join('')}
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input id="hero-rest-custom" type="number" inputmode="numeric" min="5" max="900" placeholder="Custom sec (e.g. 75)" value="${esc(d.customRest || '')}">
+        <button type="button" class="primary sm fixed" data-action="hero-rest-custom-start">Start</button>
+      </div>
+
+      <div id="dm-rest-active" class="hero-rest-active" ${rtActive ? '' : 'hidden'}>
+        <div class="hero-rest-head">
+          <span class="muted" style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em">Countdown</span>
+          <span id="dm-rest-time" class="num hero-rest-clock">${rtMins}:${rtSecs}</span>
+        </div>
+        <div class="dm-track" style="margin:8px 0 10px">
+          <div id="dm-rest-bar" class="dm-track-fill" style="width:${rtPct}%"></div>
+        </div>
+        <div class="hero-rest-controls">
+          <button type="button" class="ghost sm" data-action="hero-rest-adjust" data-delta="-15">-15s</button>
+          <button type="button" class="ghost sm" id="dm-rest-pause-btn" data-action="rt-pause">${timer.paused ? 'Resume' : 'Pause'}</button>
+          <button type="button" class="ghost sm" data-action="hero-rest-adjust" data-delta="15">+15s</button>
+          <button type="button" class="danger sm" data-action="rt-skip">Skip</button>
+        </div>
+      </div>
+
+      <div class="hero-toggle-list">
+        <button type="button" class="hero-toggle-row" data-action="hero-toggle-pref" data-pref="autoRestOnComplete" role="switch" aria-checked="${detailPrefs.autoRestOnComplete !== false}">
+          <span>Auto-start rest on set complete</span>
+          <span class="hero-switch ${detailPrefs.autoRestOnComplete !== false ? 'is-on' : ''}" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="hero-toggle-row" data-action="hero-toggle-pref" data-pref="restAlertEnabled" role="switch" aria-checked="${detailPrefs.restAlertEnabled !== false}">
+          <span>Sound / Vibration on finish</span>
+          <span class="hero-switch ${detailPrefs.restAlertEnabled !== false ? 'is-on' : ''}" aria-hidden="true"></span>
+        </button>
+      </div>
+    </div>
+  `;
+  return renderDetailModalShell('Timer & Rest Controls', `${esc(date)} · ${statusText}`, body);
+}
+
+function renderHeroSetManagerSheet(d) {
+  const date = d.date || ui.activeDate;
+  const list = getOrderedWorkoutList(date);
+  const bd = getHeroSessionBreakdown(date, list);
+  const title = getEffectiveSessionTitle(date, list);
+
+  const body = `
+    <div class="dm-kpi-grid">
+      <div class="dm-kpi">
+        <div class="dm-kpi-label">Working Sets</div>
+        <div class="dm-kpi-val is-accent">${bd.workingDone}/${bd.workingPlanned}</div>
+        <div class="dm-kpi-sub">completed</div>
+      </div>
+      <div class="dm-kpi">
+        <div class="dm-kpi-label">Warm-Up Sets</div>
+        <div class="dm-kpi-val">${bd.warmupDone}/${bd.warmupPlanned}</div>
+        <div class="dm-kpi-sub">logged</div>
+      </div>
+      <div class="dm-kpi">
+        <div class="dm-kpi-label">Remaining</div>
+        <div class="dm-kpi-val">${bd.remainingSets}</div>
+        <div class="dm-kpi-sub">to check</div>
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Per-Exercise Planned Sets</div>
+      ${bd.exercises.length ? `
+        <div class="hero-set-mgr-list">
+          ${bd.exercises.map((ex) => `
+            <div class="hero-set-mgr-row">
+              <div class="dm-row-main">
+                <div class="dm-row-title">${esc(ex.exName)}</div>
+                <div class="dm-row-meta hero-jump-meta">
+                  ${musclePillHtml(ex.muscle)}
+                  <span class="num">${ex.done} / ${ex.count} done</span>
+                </div>
+              </div>
+              <div class="dm-stepper hero-set-stepper fixed">
+                <button type="button" data-action="hero-ex-set-minus" data-ex="${esc(ex.exName)}" ${ex.count === 0 ? 'disabled' : ''} aria-label="Remove set from ${esc(ex.exName)}">−</button>
+                <span class="num">${ex.count}</span>
+                <button type="button" data-action="hero-ex-set-plus" data-ex="${esc(ex.exName)}" aria-label="Add set to ${esc(ex.exName)}">+</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      ` : '<div class="muted" style="font-size:13px">No exercises in this session yet.</div>'}
+    </div>
+
+    <button type="button" class="primary" data-action="hero-add-exercise" style="width:100%">+ Add Exercise</button>
+    <div class="row">
+      <button type="button" class="ghost sm" data-action="hero-complete-remaining" ${bd.remainingSets === 0 ? 'disabled' : ''}>Complete Remaining Sets</button>
+      <button type="button" class="danger sm" data-action="hero-uncheck-all" ${bd.totalDone === 0 ? 'disabled' : ''}>Uncheck All Sets</button>
+    </div>
+  `;
+  return renderDetailModalShell('Set Manager', `${esc(date)} · ${esc(title)}`, body);
+}
+
 function renderActiveDetailModal() {
   const d = ui.detail;
   if (!d) return '';
   const u = unitLabel();
+
+  if (d.type === 'hero-breakdown') return renderHeroBreakdownSheet(d);
+  if (d.type === 'hero-details') return renderHeroDetailsSheet(d);
+  if (d.type === 'hero-timer') return renderHeroTimerSheet(d);
+  if (d.type === 'hero-sets') return renderHeroSetManagerSheet(d);
 
   // A) WEEK STREAK CARD
   if (d.type === 'streak') {
@@ -4219,6 +4866,7 @@ function render(resetScroll = false, animateTab = false) {
   const modalChanged = ui.modal !== motion.lastModal;
   const prevBackdrop = !modalChanged ? modalEl.querySelector('.modal-backdrop') : null;
   const prevModalScroll = prevBackdrop ? prevBackdrop.scrollTop : 0;
+  const prevDetailBodyScroll = !modalChanged ? (modalEl.querySelector('.detail-body')?.scrollTop || 0) : 0;
   const prevPickerScroll = !modalChanged ? (modalEl.querySelector('.picker-list')?.scrollTop || 0) : 0;
   const prevChipScrolls = !modalChanged ? [...modalEl.querySelectorAll('.chips')].map((el) => el.scrollTop) : [];
 
@@ -4232,6 +4880,8 @@ function render(resetScroll = false, animateTab = false) {
   if (nextBackdrop && !modalChanged) {
     nextBackdrop.classList.add('is-static');
     nextBackdrop.scrollTop = prevModalScroll;
+    const db = modalEl.querySelector('.detail-body');
+    if (db) db.scrollTop = prevDetailBodyScroll;
     const pl = modalEl.querySelector('.picker-list');
     if (pl) pl.scrollTop = prevPickerScroll;
     modalEl.querySelectorAll('.chips').forEach((el, i) => {
@@ -4518,6 +5168,7 @@ document.addEventListener('click', async (e) => {
   }
 
   const action = btn.dataset.action;
+  if (action === 'open-hero-sheet' && e.target.closest('input, select, textarea')) return;
   const idx = Number(btn.dataset.idx);
   const exName = btn.dataset.ex;
 
@@ -4643,30 +5294,376 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'reset-workout') {
     haptic([15, 25, 15]);
-    delete state.sessions[ui.activeDate];
+    resetSessionTimerOnly(ui.activeDate);
     toast('Workout timer reset');
     await save();
     return;
   }
   if (action === 'finish-workout') {
     haptic([15, 40, 20]);
-    recordModalOrigin(btn);
     const sess = state.sessions[ui.activeDate] || {};
     if (sess.activeStart) {
       sess.durationSec = (sess.durationSec || 0) + Math.max(0, Math.floor((Date.now() - sess.activeStart) / 1000));
       delete sess.activeStart;
       state.sessions[ui.activeDate] = sess;
     }
-    ui.summaryData = buildWorkoutSummary(ui.activeDate);
-    ui.modal = 'summary';
+    openSummaryModal(ui.activeDate, btn);
     await save();
     return;
   }
   if (action === 'open-summary') {
-    recordModalOrigin(btn);
-    ui.summaryData = buildWorkoutSummary(ui.activeDate);
-    ui.modal = 'summary';
+    openSummaryModal(ui.activeDate, btn);
     render();
+    return;
+  }
+  if (action === 'open-hero-sheet') {
+    const sheetType = btn.dataset.sheet;
+    if (!sheetType) return;
+    recordModalOrigin(btn);
+    openDetailModal({ type: sheetType, date: ui.activeDate });
+    return;
+  }
+  if (action === 'hero-jump-ex') {
+    const targetEx = btn.dataset.ex;
+    if (!targetEx) return;
+    haptic(8);
+    ui.openEx = targetEx;
+    ui.activeSetIdx = null;
+    closeModalSmooth();
+    setTimeout(() => {
+      const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/(["\\])/g, '\\$1'));
+      const card = document.querySelector(`.ex-card[data-ex-card="${escSel(targetEx)}"]`);
+      if (card) {
+        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        card.classList.remove('is-jump-highlight');
+        void card.offsetWidth;
+        card.classList.add('is-jump-highlight');
+        setTimeout(() => card.classList.remove('is-jump-highlight'), 900);
+      }
+    }, 220);
+    return;
+  }
+  if (action === 'hero-view-summary') {
+    haptic(8);
+    const dt = ui.detail?.date || ui.activeDate;
+    ui.detail = null;
+    openSummaryModal(dt, btn);
+    render();
+    return;
+  }
+  if (action === 'hero-reset-title') {
+    const dt = ui.detail?.date || ui.activeDate;
+    if (state.sessions?.[dt]) {
+      const next = { ...state.sessions[dt] };
+      delete next.title;
+      if (hasSessionMeta(next) || next.durationSec || next.activeStart || next.startedAt) state.sessions[dt] = next;
+      else delete state.sessions[dt];
+    }
+    const defTitle = getDefaultSplitTitle(dt);
+    const inp = $('#hero-title-input');
+    if (inp) inp.value = defTitle;
+    toast('Title reset to split name');
+    await save();
+    return;
+  }
+  if (action === 'hero-set-mode') {
+    haptic(6);
+    const dt = ui.detail?.date || ui.activeDate;
+    const mode = btn.dataset.mode || 'normal';
+    state.sessions = state.sessions || {};
+    const next = { ...(state.sessions[dt] || {}) };
+    if (mode === 'normal') delete next.mode;
+    else next.mode = mode;
+    if (hasSessionMeta(next) || next.durationSec || next.activeStart || next.startedAt) state.sessions[dt] = next;
+    else delete state.sessions[dt];
+    await save();
+    return;
+  }
+  if (action === 'hero-set-rpe') {
+    haptic(6);
+    const dt = ui.detail?.date || ui.activeDate;
+    const rpeVal = Number(btn.dataset.rpe);
+    state.sessions = state.sessions || {};
+    const next = { ...(state.sessions[dt] || {}) };
+    next.rpe = next.rpe === rpeVal ? null : rpeVal;
+    if (next.rpe == null) delete next.rpe;
+    if (hasSessionMeta(next) || next.durationSec || next.activeStart || next.startedAt) state.sessions[dt] = next;
+    else delete state.sessions[dt];
+    await save();
+    return;
+  }
+  if (action === 'hero-toggle-tag') {
+    haptic(6);
+    const dt = ui.detail?.date || ui.activeDate;
+    const tag = btn.dataset.tag;
+    if (!tag) return;
+    state.sessions = state.sessions || {};
+    const next = { ...(state.sessions[dt] || {}) };
+    const tags = Array.isArray(next.tags) ? [...next.tags] : [];
+    const pos = tags.indexOf(tag);
+    if (pos >= 0) tags.splice(pos, 1);
+    else tags.push(tag);
+    if (tags.length) next.tags = tags;
+    else delete next.tags;
+    if (hasSessionMeta(next) || next.durationSec || next.activeStart || next.startedAt) state.sessions[dt] = next;
+    else delete state.sessions[dt];
+    await save();
+    return;
+  }
+  if (action === 'hero-toggle-save-split') {
+    haptic(6);
+    if (ui.detail) {
+      ui.detail.savingSplit = !ui.detail.savingSplit;
+      if (ui.detail.savingSplit) ui.detail.duplicating = false;
+      render();
+    }
+    return;
+  }
+  if (action === 'hero-confirm-save-split') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const list = getOrderedWorkoutList(dt);
+    if (!list.length) return toast('Add at least one exercise first');
+    const name = ($('#hero-new-split-name')?.value || '').trim();
+    if (!name) return toast('Enter a split name');
+    state.sp = state.sp || [];
+    state.sp.push({ n: name, days: [{ n: name, e: [...list] }] });
+    if (ui.detail) {
+      ui.detail.savingSplit = false;
+      ui.detail.newSplitName = '';
+    }
+    haptic([12, 30, 16]);
+    toast(`Saved split "${name}"`);
+    await save();
+    return;
+  }
+  if (action === 'hero-toggle-dup') {
+    haptic(6);
+    if (ui.detail) {
+      ui.detail.duplicating = !ui.detail.duplicating;
+      if (ui.detail.duplicating) ui.detail.savingSplit = false;
+      render();
+    }
+    return;
+  }
+  if (action === 'hero-confirm-dup') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const targetDate = ($('#hero-dup-date')?.value || '').trim();
+    if (!targetDate) return toast('Choose a target date');
+    if (targetDate === dt) return toast('Pick a different date');
+    const list = getOrderedWorkoutList(dt);
+    if (!list.length) return toast('No exercises to duplicate');
+    let copied = 0;
+    state.hiddenEx = state.hiddenEx || {};
+    state.hiddenEx[targetDate] = (state.hiddenEx[targetDate] || []).filter((x) => !list.includes(x));
+    list.forEach((ex) => {
+      const srcLog = state.logs.find((l) => l.d === dt && l.ex === ex);
+      const existing = state.logs.find((l) => l.d === targetDate && l.ex === ex);
+      if (existing && existing.sets.length) return;
+      const dstLog = getOrCreateLog(targetDate, ex);
+      if (srcLog && srcLog.sets.length) {
+        dstLog.sets = srcLog.sets.map((s) => ({ ...s, done: false }));
+      } else if (!dstLog.sets.length) {
+        const kind = getExKind(ex);
+        dstLog.sets = [{ ...(kind === 'timed' ? { sec: 30, r: 1, w: 0 } : { r: 8, w: kind === 'bodyweight' ? 0 : 20 }), type: 'working', done: false }];
+      }
+      const ss = state.supersets?.[dt]?.[ex];
+      if (ss) {
+        state.supersets[targetDate] = state.supersets[targetDate] || {};
+        state.supersets[targetDate][ex] = ss;
+      }
+      copied += 1;
+    });
+    if (!state.exOrder[targetDate]?.length) {
+      state.exOrder[targetDate] = [...list];
+    }
+    if (ui.detail) ui.detail.duplicating = false;
+    haptic([12, 24]);
+    toast(copied ? `Copied ${copied} exercise${copied === 1 ? '' : 's'} to ${targetDate}` : `Exercises already exist on ${targetDate}`);
+    await save();
+    return;
+  }
+  if (action === 'hero-timer-toggle') {
+    const dt = ui.detail?.date || ui.activeDate;
+    state.sessions = state.sessions || {};
+    const sess = { ...(state.sessions[dt] || {}) };
+    if (sess.activeStart) {
+      sess.durationSec = (sess.durationSec || 0) + Math.max(0, Math.floor((Date.now() - sess.activeStart) / 1000));
+      delete sess.activeStart;
+      state.sessions[dt] = sess;
+      haptic(8);
+    } else {
+      if (!sess.startedAt) sess.startedAt = Date.now();
+      sess.activeStart = Date.now();
+      state.sessions[dt] = sess;
+      haptic(12);
+    }
+    await save();
+    return;
+  }
+  if (action === 'hero-timer-reset') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const elapsed = getSessionElapsedSec(dt);
+    if (elapsed > 0 && !confirm('Reset workout timer to 00:00:00?')) return;
+    haptic([15, 25, 15]);
+    resetSessionTimerOnly(dt);
+    toast('Workout timer reset');
+    await save();
+    return;
+  }
+  if (action === 'hero-dur-delta') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const delta = Number(btn.dataset.delta) || 0;
+    haptic(6);
+    setSessionDurationExact(dt, getSessionElapsedSec(dt) + delta);
+    await save();
+    return;
+  }
+  if (action === 'hero-dur-preset') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const mins = Number(btn.dataset.mins) || 0;
+    haptic(8);
+    setSessionDurationExact(dt, mins * 60);
+    toast(`Duration set to ${mins}m`);
+    await save();
+    return;
+  }
+  if (action === 'hero-rest-start') {
+    const sec = Math.max(5, Number(btn.dataset.sec) || 60);
+    haptic(10);
+    startRest(sec);
+    updateLiveRestSheetDOM();
+    return;
+  }
+  if (action === 'hero-rest-custom-start') {
+    const sec = Math.round(Number($('#hero-rest-custom')?.value) || 0);
+    if (sec < 5) return toast('Enter at least 5 seconds');
+    if (ui.detail) ui.detail.customRest = sec;
+    haptic(10);
+    startRest(Math.min(900, sec));
+    updateLiveRestSheetDOM();
+    return;
+  }
+  if (action === 'hero-rest-adjust') {
+    const delta = Number(btn.dataset.delta) || 0;
+    if (timer.remaining <= 0) return;
+    haptic(6);
+    if (timer.paused) {
+      timer.remaining = Math.max(0, timer.remaining + delta);
+      if (timer.remaining <= 0) {
+        finishRestTimer(true);
+        return;
+      }
+    } else {
+      timer.endAt += delta * 1000;
+      if (timer.endAt <= Date.now()) {
+        finishRestTimer(true);
+        return;
+      }
+      if (delta > 0) timer.remaining = Math.ceil((timer.endAt - Date.now()) / 1000);
+      else tickRestTimer();
+      scheduleRestNotification(timer.endAt);
+    }
+    if (delta > 0) timer.total = Math.max(timer.total, timer.remaining);
+    updateRestUI();
+    return;
+  }
+  if (action === 'hero-toggle-pref') {
+    const pref = btn.dataset.pref;
+    if (pref !== 'autoRestOnComplete' && pref !== 'restAlertEnabled') return;
+    haptic(6);
+    detailPrefs[pref] = detailPrefs[pref] === false ? true : false;
+    saveDetailPrefs();
+    render();
+    return;
+  }
+  if (action === 'hero-ex-set-plus') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const targetEx = btn.dataset.ex;
+    if (!targetEx) return;
+    haptic(6);
+    const log = getOrCreateLog(dt, targetEx);
+    const kind = getExKind(targetEx);
+    const last = log.sets[log.sets.length - 1];
+    const newSet = kind === 'timed'
+      ? { sec: last ? (last.sec ?? last.r ?? 30) : 30, r: 1, w: last ? last.w : 0, type: 'working', done: false }
+      : { r: last ? last.r : 8, w: last ? last.w : (kind === 'bodyweight' ? 0 : 20), type: 'working', done: false };
+    log.sets.push(newSet);
+    await save();
+    return;
+  }
+  if (action === 'hero-ex-set-minus') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const targetEx = btn.dataset.ex;
+    if (!targetEx) return;
+    const log = state.logs.find((l) => l.d === dt && l.ex === targetEx);
+    if (!log || !log.sets.length) return;
+    let remIdx = -1;
+    for (let i = log.sets.length - 1; i >= 0; i--) {
+      if (!log.sets[i].done) { remIdx = i; break; }
+    }
+    if (remIdx < 0) {
+      if (!confirm(`Remove the last completed set from ${targetEx}?`)) return;
+      remIdx = log.sets.length - 1;
+    }
+    haptic(6);
+    log.sets.splice(remIdx, 1);
+    if (!log.sets.length && !log.note) state.logs.splice(state.logs.indexOf(log), 1);
+    await save();
+    return;
+  }
+  if (action === 'hero-add-exercise') {
+    haptic(8);
+    if (history.state?.ironlogDetail) {
+      try { history.back(); } catch { /* ignore */ }
+    }
+    ui.detail = null;
+    unlockModalScroll();
+    recordModalOrigin(btn);
+    ui.exPickerSearch = '';
+    ui.exPickerMuscle = 'ALL';
+    delete motion.glideRects['picker-muscle'];
+    delete motion.glideScrolls['picker-muscle'];
+    motion.searchOpen['ex-picker'] = false;
+    ui.modal = 'ex-picker';
+    render();
+    return;
+  }
+  if (action === 'hero-complete-remaining') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const list = getOrderedWorkoutList(dt);
+    let pending = 0;
+    list.forEach((ex) => {
+      const log = state.logs.find((l) => l.d === dt && l.ex === ex);
+      if (log) pending += log.sets.filter((s) => !s.done).length;
+    });
+    if (!pending) return;
+    if (!confirm(`Mark all ${pending} remaining set${pending === 1 ? '' : 's'} as completed?`)) return;
+    haptic([12, 24]);
+    list.forEach((ex) => {
+      const log = state.logs.find((l) => l.d === dt && l.ex === ex);
+      if (log) log.sets.forEach((s) => { s.done = true; });
+    });
+    toast(`Completed ${pending} remaining set${pending === 1 ? '' : 's'}`);
+    await save();
+    return;
+  }
+  if (action === 'hero-uncheck-all') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const list = getOrderedWorkoutList(dt);
+    let checked = 0;
+    list.forEach((ex) => {
+      const log = state.logs.find((l) => l.d === dt && l.ex === ex);
+      if (log) checked += log.sets.filter((s) => s.done).length;
+    });
+    if (!checked) return;
+    if (!confirm(`Uncheck all ${checked} completed set${checked === 1 ? '' : 's'}?`)) return;
+    haptic([12, 20]);
+    list.forEach((ex) => {
+      const log = state.logs.find((l) => l.d === dt && l.ex === ex);
+      if (log) log.sets.forEach((s) => { s.done = false; });
+    });
+    toast(`Unchecked ${checked} set${checked === 1 ? '' : 's'}`);
+    await save();
     return;
   }
   if (action === 'pick-split') {
@@ -4935,7 +5932,7 @@ document.addEventListener('click', async (e) => {
         delete motion.rowPRBadges[rowKey];
         haptic([12, 24]);
       }
-      if (ui.activeDate === today()) startRest(getExRest(exName));
+      if (ui.activeDate === today() && detailPrefs.autoRestOnComplete !== false) startRest(getExRest(exName));
     } else {
       delete motion.rowPRBadges[rowKey];
       haptic(6);
@@ -5344,9 +6341,7 @@ document.addEventListener('click', async (e) => {
     const mins = Math.max(0, Math.min(600, Math.round(Number($('#summary-dur-mins')?.value) || 0)));
     const dt = ui.summaryData?.date;
     if (dt) {
-      state.sessions = state.sessions || {};
-      state.sessions[dt] = { ...(state.sessions[dt] || {}), durationSec: mins * 60 };
-      ui.summaryData.durationSec = mins * 60;
+      setSessionDurationExact(dt, mins * 60);
       ui.editingSummaryDur = false;
       toast(`Duration set to ${mins}m`);
       await save();
@@ -6087,6 +7082,19 @@ function importStrongHevyCsv(text) {
 }
 
 document.addEventListener('change', async (e) => {
+  if (e.target.id === 'hero-dup-date' && ui.detail) {
+    ui.detail.dupDate = e.target.value;
+    return;
+  }
+  if (e.target.id === 'hero-dur-h' || e.target.id === 'hero-dur-m' || e.target.id === 'hero-dur-s') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const h = Math.max(0, Math.min(23, Math.round(Number($('#hero-dur-h')?.value) || 0)));
+    const m = Math.max(0, Math.min(59, Math.round(Number($('#hero-dur-m')?.value) || 0)));
+    const s = Math.max(0, Math.min(59, Math.round(Number($('#hero-dur-s')?.value) || 0)));
+    setSessionDurationExact(dt, h * 3600 + m * 60 + s);
+    await save();
+    return;
+  }
   if (e.target.id === 'file-csv-import') {
     const file = e.target.files[0];
     e.target.value = '';
@@ -6144,6 +7152,79 @@ document.addEventListener('change', async (e) => {
 });
 
 document.addEventListener('input', async (e) => {
+  if (e.target.id === 'hero-title-input') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const val = e.target.value;
+    state.sessions = state.sessions || {};
+    const next = { ...(state.sessions[dt] || {}) };
+    if (val.trim()) next.title = val;
+    else delete next.title;
+    if (hasSessionMeta(next) || next.durationSec || next.activeStart || next.startedAt) state.sessions[dt] = next;
+    else delete state.sessions[dt];
+    const titleEl = document.querySelector('.hero-split-title');
+    if (titleEl) titleEl.textContent = getEffectiveSessionTitle(dt);
+    await DB.set(state);
+    scheduleAutoBackup();
+    return;
+  }
+  if (e.target.id === 'hero-notes-input') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const val = e.target.value;
+    state.sessions = state.sessions || {};
+    const next = { ...(state.sessions[dt] || {}) };
+    if (val.trim()) next.notes = val;
+    else delete next.notes;
+    if (hasSessionMeta(next) || next.durationSec || next.activeStart || next.startedAt) state.sessions[dt] = next;
+    else delete state.sessions[dt];
+    const st = $('#hero-notes-status');
+    if (st) st.textContent = 'Saving...';
+    await DB.set(state);
+    scheduleAutoBackup();
+    if (st) st.textContent = 'Saved ✓';
+    return;
+  }
+  if (e.target.id === 'hero-bw-input') {
+    const dt = ui.detail?.date || ui.activeDate;
+    const rawStr = e.target.value.trim();
+    state.bodyLogs = state.bodyLogs || [];
+    const idx = state.bodyLogs.findIndex((b) => b.d === dt);
+    const prev = idx >= 0 ? state.bodyLogs[idx] : null;
+    if (!rawStr) {
+      if (prev) {
+        if (prev.waistCm || prev.chestCm || prev.armsCm || prev.note) {
+          state.bodyLogs[idx] = { ...prev, weightKg: null };
+        } else {
+          state.bodyLogs.splice(idx, 1);
+        }
+      }
+      const st = $('#hero-bw-status');
+      if (st) st.textContent = unitLabel();
+      await DB.set(state);
+      scheduleAutoBackup();
+      return;
+    }
+    const num = Number(rawStr);
+    if (!Number.isFinite(num) || num <= 0) return;
+    const weightKg = fromDisplayWeight(num);
+    const entry = prev
+      ? { ...prev, weightKg }
+      : { d: dt, weightKg, waistCm: null, chestCm: null, armsCm: null, note: '' };
+    if (idx >= 0) state.bodyLogs[idx] = entry;
+    else state.bodyLogs.push(entry);
+    const st = $('#hero-bw-status');
+    if (st) st.textContent = 'Saved ✓';
+    await DB.set(state);
+    scheduleAutoBackup();
+    return;
+  }
+  if (e.target.id === 'hero-new-split-name' && ui.detail) {
+    ui.detail.newSplitName = e.target.value;
+    return;
+  }
+  if (e.target.id === 'hero-rest-custom' && ui.detail) {
+    ui.detail.customRest = e.target.value;
+    return;
+  }
   if (e.target.dataset?.exHubNote) {
     const ex = e.target.dataset.exHubNote;
     state.exNotes = state.exNotes || {};
@@ -6401,16 +7482,16 @@ function setupFluidInteractions() {
     }
   });
 
-  // 2b. Browser popstate closes open DetailModal instead of leaving app
+  // 2b. Browser popstate closes open DetailModal / Summary sheet instead of leaving app
   window.addEventListener('popstate', () => {
-    if (ui.modal === 'detail') {
+    if (ui.modal === 'detail' || ui.modal === 'summary') {
       closeModalSmooth(true);
     }
   });
 
-  // 2c. Keyboard activation (Enter/Space) for clickable bento & volume cards
+  // 2c. Keyboard activation (Enter/Space) for clickable bento, volume & hero zone cards
   document.addEventListener('keydown', (e) => {
-    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[role="button"][data-action="open-detail"]')) {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[role="button"][data-action="open-detail"], [role="button"][data-action="open-hero-sheet"]')) {
       e.preventDefault();
       e.target.click();
     }
