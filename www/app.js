@@ -1,21 +1,41 @@
 const MUSCLES = [
-  'Chest', 'Back', 'Shoulders', 'Biceps', 'Triceps',
-  'Quads', 'Hamstrings', 'Glutes', 'Calves', 'Abs'
+  'Chest', 'Back', 'Shoulders', 'Biceps', 'Triceps', 'Legs', 'Core'
 ];
 
 const DEFAULT_EXERCISES = {
   Chest: 'Bench Press,Incline Dumbbell Press,Chest Fly,Dips',
-  Back: 'Pull-up,Barbell Row,Lat Pulldown,Seated Cable Row',
+  Back: 'Deadlift,Pull-up,Barbell Row,Lat Pulldown,Seated Cable Row',
   Shoulders: 'Overhead Press,Lateral Raise,Rear Delt Fly',
   Biceps: 'Barbell Curl,Hammer Curl',
   Triceps: 'Tricep Pushdown,Skull Crusher',
-  Quads: 'Squat,Leg Press,Leg Extension',
-  Hamstrings: 'Romanian Deadlift,Leg Curl',
-  Glutes: 'Hip Thrust',
-  Calves: 'Calf Raise',
-  Abs: 'Cable Crunch,Hanging Leg Raise',
-  Deadlift: 'Deadlift'
+  Legs: 'Squat,Leg Press,Leg Extension,Romanian Deadlift,Leg Curl,Hip Thrust,Calf Raise',
+  Core: 'Cable Crunch,Hanging Leg Raise'
 };
+
+const CANONICAL_MUSCLE_SET = new Set(MUSCLES);
+const DEFAULT_MUSCLE_TARGETS = {
+  Chest: { min: 10, max: 20 },
+  Back: { min: 10, max: 20 },
+  Shoulders: { min: 10, max: 20 },
+  Biceps: { min: 10, max: 20 },
+  Triceps: { min: 10, max: 20 },
+  Legs: { min: 12, max: 20 },
+  Core: { min: 8, max: 16 }
+};
+
+function normalizeMuscleGroup(muscle) {
+  const raw = String(muscle || '').trim();
+  const key = raw.toLowerCase();
+  if (!key) return 'Chest';
+  if (key === 'chest') return 'Chest';
+  if (key === 'back' || key === 'deadlift') return 'Back';
+  if (key === 'shoulders' || key === 'shoulder') return 'Shoulders';
+  if (key === 'biceps' || key === 'bicep') return 'Biceps';
+  if (key === 'triceps' || key === 'tricep') return 'Triceps';
+  if (key === 'quads' || key === 'quad' || key === 'hamstrings' || key === 'hamstring' || key === 'glutes' || key === 'glute' || key === 'calves' || key === 'calf' || key === 'leg' || key === 'legs') return 'Legs';
+  if (key === 'abs' || key === 'ab' || key === 'abdominals' || key === 'abdominal' || key === 'obliques' || key === 'oblique' || key === 'core') return 'Core';
+  return raw;
+}
 
 const DEFAULT_BODYWEIGHT = new Set(['Pull-up', 'Dips', 'Hanging Leg Raise']);
 
@@ -141,6 +161,68 @@ const normalizeSetType = (t) => {
   return 'normal';
 };
 const isWarmupSet = (s) => normalizeSetType(s?.type) === 'warmup';
+const isDropSet = (s) => normalizeSetType(s?.type) === 'drop';
+const sanitizeRepsInput = (val) => String(val ?? '').replace(/[^0-9]/g, '');
+const parseWholeReps = (val) => parseInt(sanitizeRepsInput(val), 10) || 0;
+const HIGH_REP_WARN_THRESHOLD = 30;
+const hasHighRepStage = (s, kind) => {
+  if (!s || kind === 'timed') return false;
+  return getSetStages(s).some((st) => (parseInt(st.r, 10) || 0) > HIGH_REP_WARN_THRESHOLD);
+};
+const highRepHintText = (s) => (isDropSet(s)
+  ? '30+ reps in one stage can skew Est. 1RM — split extra drops with + Drop'
+  : '30+ reps can skew Est. 1RM — logging a drop set? Tap D');
+const syncHighRepWarningDOM = (exName, idx, setObj) => {
+  const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/(["\\])/g, '\\$1'));
+  const el = document.querySelector(`[data-high-rep="${escSel(`${exName}|${idx}`)}"]`);
+  if (!el) return;
+  const kind = getExKind(exName);
+  const show = hasHighRepStage(setObj, kind);
+  el.hidden = !show;
+  if (show) el.textContent = highRepHintText(setObj);
+};
+
+const parseStoredIntReps = (val) => {
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, Math.trunc(val));
+  const n = parseInt(String(val ?? '').trim(), 10);
+  return Number.isFinite(n) ? Math.max(0, n) : 0;
+};
+
+const normalizeDropStage = (d) => {
+  if (!d || typeof d !== 'object') return null;
+  const w = Math.max(0, Number(d.w ?? d.weight) || 0);
+  const r = parseStoredIntReps(d.r ?? d.reps);
+  return { w, r };
+};
+const getSetDrops = (s) => (isDropSet(s) && Array.isArray(s?.drops) ? s.drops : []);
+const getSetStages = (s) => {
+  const base = { w: Number(s?.w) || 0, r: Number(s?.r) || 0, sec: s?.sec, isPrimary: true };
+  const extras = getSetDrops(s).map((d) => ({ w: Number(d.w) || 0, r: Number(d.r) || 0, isPrimary: false }));
+  return [base, ...extras];
+};
+const cloneSetForCopy = (s) => {
+  const copy = { ...s, done: false };
+  if (copy.r != null) copy.r = parseStoredIntReps(copy.r);
+  if (Array.isArray(s?.drops) && s.drops.length) {
+    copy.drops = s.drops.map((d) => ({ w: Number(d.w) || 0, r: parseStoredIntReps(d.r) }));
+  } else {
+    delete copy.drops;
+  }
+  return copy;
+};
+const getNextDropStage = (s) => {
+  const drops = getSetDrops(s);
+  const last = drops.length ? drops[drops.length - 1] : s;
+  const lastWDisp = toDisplayWeight(last?.w || 0);
+  const step = lastWDisp <= 10 ? 2.5 : 5;
+  const nextWDisp = Math.max(0, Math.round((lastWDisp - step) * 10) / 10);
+  const nextR = Number(last?.r) > 0 ? Math.round(Number(last.r)) : 0;
+  return { w: fromDisplayWeight(nextWDisp), r: nextR };
+};
+const calcSetVolumeDisp = (s) => {
+  if (!s) return 0;
+  return getSetStages(s).reduce((sum, st) => sum + toDisplayWeight(st.w || 0) * (Number(st.r) || 0), 0);
+};
 const DEFAULT_PROTEIN_PRESETS = [
   { name: 'Post-workout shake', g: 25 },
   { name: 'Soya chunks', g: 26 },
@@ -210,15 +292,20 @@ function loadDetailPrefs() {
     const parsed = JSON.parse(raw);
     const goal = Math.min(7, Math.max(1, Math.round(Number(parsed?.weeklyGoal) || 1)));
     const targets = {};
+    let targetsChanged = false;
     if (parsed?.muscleTargets && typeof parsed.muscleTargets === 'object') {
       Object.entries(parsed.muscleTargets).forEach(([k, v]) => {
+        if (!CANONICAL_MUSCLE_SET.has(k)) {
+          targetsChanged = true;
+          return;
+        }
         const min = Math.max(0, Math.round(Number(v?.min) || 0));
         const max = Math.max(min + 1, Math.round(Number(v?.max) || 20));
         targets[k] = { min, max };
       });
     }
     const entries = parsed?.proteinEntries && typeof parsed.proteinEntries === 'object' ? parsed.proteinEntries : {};
-    return {
+    const result = {
       weeklyGoal: goal,
       muscleTargets: targets,
       proteinEntries: entries,
@@ -227,6 +314,10 @@ function loadDetailPrefs() {
       autoRestOnComplete: parsed?.autoRestOnComplete !== false,
       restAlertEnabled: parsed?.restAlertEnabled !== false
     };
+    if (targetsChanged) {
+      try { localStorage.setItem(DETAIL_PREFS_KEY, JSON.stringify(result)); } catch { /* ignore */ }
+    }
+    return result;
   } catch {
     return { weeklyGoal: 1, muscleTargets: {}, proteinEntries: {}, compactPill: false, hidePillOnScroll: false, autoRestOnComplete: true, restAlertEnabled: true };
   }
@@ -242,10 +333,32 @@ function saveDetailPrefs() {
   }
 }
 
+function migrateMuscleTargets() {
+  if (!detailPrefs || typeof detailPrefs !== 'object') return false;
+  const raw = detailPrefs.muscleTargets && typeof detailPrefs.muscleTargets === 'object' ? detailPrefs.muscleTargets : {};
+  const next = {};
+  let changed = false;
+  Object.entries(raw).forEach(([k, v]) => {
+    if (!CANONICAL_MUSCLE_SET.has(k)) {
+      changed = true;
+      return;
+    }
+    const min = Math.max(0, Math.round(Number(v?.min) || 0));
+    const max = Math.max(min + 1, Math.round(Number(v?.max) || 20));
+    next[k] = { min, max };
+  });
+  if (changed) {
+    detailPrefs.muscleTargets = next;
+    saveDetailPrefs();
+  }
+  return changed;
+}
+
 function getMuscleTarget(muscle) {
-  const custom = detailPrefs.muscleTargets?.[muscle];
+  const canon = normalizeMuscleGroup(muscle);
+  const custom = detailPrefs.muscleTargets?.[canon];
   if (custom) return { min: custom.min, max: custom.max };
-  return { min: 10, max: 20 };
+  return DEFAULT_MUSCLE_TARGETS[canon] ? { ...DEFAULT_MUSCLE_TARGETS[canon] } : { min: 10, max: 20 };
 }
 
 function toTitleCase(str) {
@@ -293,7 +406,7 @@ function getAllSessionsMeta() {
           if (isWarmupSet(s)) return;
           workingSets += 1;
           muscles[m] = (muscles[m] || 0) + 1;
-          volume += (Number(s.r) || 0) * toDisplayWeight(s.w || 0);
+          volume += calcSetVolumeDisp(s);
         });
       });
       const dur = Number(state.sessions?.[date]?.durationSec) || 0;
@@ -384,11 +497,23 @@ function getMonthPRCount(ym) {
     const isTimed = getExKind(l.ex) === 'timed';
     l.sets.forEach((s) => {
       if (isWarmupSet(s)) return;
-      const val = isTimed ? (Number(s.sec ?? s.r) || 0) : calc1RM(Number(s.w) || 0, Number(s.r) || 0);
-      if (val <= 0) return;
+      if (isTimed) {
+        const val = Number(s.sec ?? s.r) || 0;
+        if (val <= 0) return;
+        const prev = seen[l.ex];
+        if (prev != null && val > prev && l.d.startsWith(ym)) prs += 1;
+        if (prev == null || val > prev) seen[l.ex] = val;
+        return;
+      }
+      let bestSetVal = 0;
+      getSetStages(s).forEach((st) => {
+        const val = calc1RM(Number(st.w) || 0, Number(st.r) || 0);
+        if (val > bestSetVal) bestSetVal = val;
+      });
+      if (bestSetVal <= 0) return;
       const prev = seen[l.ex];
-      if (prev != null && val > prev && l.d.startsWith(ym)) prs += 1;
-      if (prev == null || val > prev) seen[l.ex] = val;
+      if (prev != null && bestSetVal > prev && l.d.startsWith(ym)) prs += 1;
+      if (prev == null || bestSetVal > prev) seen[l.ex] = bestSetVal;
     });
   });
   return prs;
@@ -725,12 +850,12 @@ function getHeroSessionBreakdown(date, list) {
       } else {
         exWorkPlan += 1;
         workingPlanned += 1;
-        if (s.done) {
+        if (s.done && !isWarmupSet(s)) {
           exWorkDone += 1;
           workingDone += 1;
         }
       }
-      if (s.done) {
+      if (s.done && !isWarmupSet(s)) {
         if (kind === 'timed') {
           const sec = Number(s.sec ?? s.r ?? 0);
           if (sec > bestScore) {
@@ -738,21 +863,27 @@ function getHeroSessionBreakdown(date, list) {
             bestSetLabel = s.w > 0 ? `${toDisplayWeight(s.w)} ${u} × ${sec}s` : `${sec}s`;
           }
         } else if (kind === 'bodyweight') {
-          const w = Number(s.w) || 0;
-          const r = Number(s.r) || 0;
-          const score = w * 100 + r;
-          if (score > bestScore) {
-            bestScore = score;
-            bestSetLabel = w > 0 ? `BW+${toDisplayWeight(w)} ${u} × ${r}` : `BW × ${r}`;
-          }
+          getSetStages(s).forEach((st) => {
+            const w = Number(st.w) || 0;
+            const r = Number(st.r) || 0;
+            if (r <= 0) return;
+            const score = w * 100 + r;
+            if (score > bestScore) {
+              bestScore = score;
+              bestSetLabel = w > 0 ? `BW+${toDisplayWeight(w)} ${u} × ${r}` : `BW × ${r}`;
+            }
+          });
         } else {
-          const w = Number(s.w) || 0;
-          const r = Number(s.r) || 0;
-          const est = w * (1 + r / 30);
-          if (est > bestScore || (est === bestScore && w > 0)) {
-            bestScore = est;
-            bestSetLabel = `${toDisplayWeight(w)} ${u} × ${r}`;
-          }
+          getSetStages(s).forEach((st) => {
+            const w = Number(st.w) || 0;
+            const r = Number(st.r) || 0;
+            if (r <= 0) return;
+            const est = calc1RM(w, r);
+            if (est > bestScore || (est === bestScore && w > 0)) {
+              bestScore = est;
+              bestSetLabel = `${toDisplayWeight(w)} ${u} × ${r}`;
+            }
+          });
         }
       }
     });
@@ -808,11 +939,40 @@ const formatSetShort = (s, kind) => {
     const sec = s.sec ?? s.r ?? 0;
     return s.w > 0 ? `${sec}s @ ${toDisplayWeight(s.w)}${unitLabel()}` : `${sec}s`;
   }
+  const drops = getSetDrops(s);
+  if (drops.length > 0) {
+    const fmtStage = (st) => {
+      const wDisp = toDisplayWeight(st.w || 0);
+      const r = Number(st.r) || 0;
+      if (kind === 'bodyweight') {
+        return wDisp > 0 ? `BW+${wDisp}×${r}` : `BW×${r}`;
+      }
+      return `${wDisp}×${r}`;
+    };
+    return `[D] ${getSetStages(s).map(fmtStage).join(' → ')}`;
+  }
   if (kind === 'bodyweight') {
     const wStr = s.w > 0 ? `BW+${toDisplayWeight(s.w)}${unitLabel()}` : 'BW';
     return `${s.r}×${wStr}`;
   }
   return `${s.r}×${toDisplayWeight(s.w)}${unitLabel()}`;
+};
+
+const formatSetHtml = (s, kind, includeRpe = false) => {
+  const rpeHtml = includeRpe && s.rpe ? ` <span class="muted" style="font-weight:500">@${esc(s.rpe)}</span>` : '';
+  const drops = getSetDrops(s);
+  if (kind !== 'timed' && drops.length > 0) {
+    const fmtStage = (st) => {
+      const wDisp = toDisplayWeight(st.w || 0);
+      const r = Number(st.r) || 0;
+      if (kind === 'bodyweight') {
+        return wDisp > 0 ? `BW+${wDisp}×${r}` : `BW×${r}`;
+      }
+      return `${wDisp}×${r}`;
+    };
+    return `<span class="set-drop-badge">D</span> ${esc(getSetStages(s).map(fmtStage).join(' → '))}${rpeHtml}`;
+  }
+  return `${esc(formatSetShort(s, kind))}${rpeHtml}`;
 };
 
 const TAB_ORDER = ['workout', 'history', 'splits', 'progress', 'settings'];
@@ -1632,7 +1792,7 @@ function checkPRDetail(exName, setObj, excludeLog) {
   if (isWarmupSet(setObj)) return null;
   const kind = getExKind(exName);
   const targetDate = excludeLog?.d || null;
-  const pastSets = state.logs
+  const pastRawSets = state.logs
     .filter((l) => l.ex === exName && l !== excludeLog && (!targetDate || l.d <= targetDate))
     .flatMap((l) => l.sets)
     .filter((s) => !isWarmupSet(s));
@@ -1640,37 +1800,50 @@ function checkPRDetail(exName, setObj, excludeLog) {
   if (kind === 'timed') {
     const sec = Number(setObj.sec ?? setObj.r) || 0;
     if (sec <= 0) return null;
-    if (!pastSets.length) return { type: 'Baseline Set', isPR: false, msg: 'Baseline Set logged' };
-    const maxSec = Math.max(0, ...pastSets.map((s) => Number(s.sec ?? s.r) || 0));
+    if (!pastRawSets.length) return { type: 'Baseline Set', isPR: false, msg: 'Baseline Set logged' };
+    const maxSec = Math.max(0, ...pastRawSets.map((s) => Number(s.sec ?? s.r) || 0));
     if (sec > maxSec) return { type: 'Duration PR', isPR: true, msg: `New Duration PR: ${sec}s!` };
     return null;
   }
 
-  const weightKg = Number(setObj.w) || 0;
-  const reps = Number(setObj.r) || 0;
-  if (reps <= 0 || (kind === 'weighted' && weightKg <= 0)) return null;
-  if (!pastSets.length) return { type: 'Baseline Set', isPR: false, msg: 'Baseline Set logged' };
+  const pastStages = pastRawSets.flatMap((s) => getSetStages(s)).filter((st) => (Number(st.r) || 0) > 0 && (kind !== 'weighted' || (Number(st.w) || 0) > 0));
+  const curStages = getSetStages(setObj).filter((st) => (Number(st.r) || 0) > 0 && (kind !== 'weighted' || (Number(st.w) || 0) > 0));
+  if (!curStages.length) return null;
+  if (!pastStages.length) return { type: 'Baseline Set', isPR: false, msg: 'Baseline Set logged' };
 
   const eps = 1e-4;
-  const maxW = Math.max(0, ...pastSets.map((s) => Number(s.w) || 0));
-  const max1RM = Math.max(0, ...pastSets.map((s) => calc1RM(Number(s.w) || 0, Number(s.r) || 0)));
-  const maxRepsAtWeight = Math.max(0, ...pastSets.filter((s) => (Number(s.w) || 0) + eps >= weightKg).map((s) => Number(s.r) || 0));
-  const est1RM = calc1RM(weightKg, reps);
-  const dispW = toDisplayWeight(weightKg);
+  const maxW = Math.max(0, ...pastStages.map((st) => Number(st.w) || 0));
+  const max1RM = Math.max(0, ...pastStages.map((st) => calc1RM(Number(st.w) || 0, Number(st.r) || 0)));
   const dispMaxW = toDisplayWeight(maxW);
-  const disp1RM = toDisplayWeight(est1RM);
   const dispMax1RM = toDisplayWeight(max1RM);
 
-  if (weightKg > maxW + eps && dispW > dispMaxW) {
-    return { type: 'Weight PR', isPR: true, msg: `New Weight PR: ${kind === 'bodyweight' ? 'BW+' : ''}${dispW} ${unitLabel()}!` };
-  }
-  if (reps > maxRepsAtWeight && maxRepsAtWeight > 0) {
-    const wLabel = kind === 'bodyweight' && weightKg === 0 ? 'BW' : `${dispW} ${unitLabel()}`;
-    return { type: 'Rep PR', isPR: true, msg: `New Rep PR: ${reps} reps @ ${wLabel}!` };
-  }
-  if (est1RM > max1RM + eps && disp1RM > dispMax1RM && weightKg > 0) {
-    return { type: '1RM PR', isPR: true, msg: `New Est. 1RM PR: ${disp1RM} ${unitLabel()}!` };
-  }
+  let bestWeightPR = null;
+  let bestRepPR = null;
+  let best1RMPR = null;
+
+  curStages.forEach((st) => {
+    const weightKg = Number(st.w) || 0;
+    const reps = Number(st.r) || 0;
+    const dispW = toDisplayWeight(weightKg);
+    const est1RM = calc1RM(weightKg, reps);
+    const disp1RM = toDisplayWeight(est1RM);
+    const maxRepsAtWeight = Math.max(0, ...pastStages.filter((p) => (Number(p.w) || 0) + eps >= weightKg).map((p) => Number(p.r) || 0));
+
+    if (weightKg > maxW + eps && dispW > dispMaxW && (!bestWeightPR || weightKg > bestWeightPR.val)) {
+      bestWeightPR = { val: weightKg, res: { type: 'Weight PR', isPR: true, msg: `New Weight PR: ${kind === 'bodyweight' ? 'BW+' : ''}${dispW} ${unitLabel()}!` } };
+    }
+    if (reps > maxRepsAtWeight && maxRepsAtWeight > 0 && (!bestRepPR || reps > bestRepPR.val)) {
+      const wLabel = kind === 'bodyweight' && weightKg === 0 ? 'BW' : `${dispW} ${unitLabel()}`;
+      bestRepPR = { val: reps, res: { type: 'Rep PR', isPR: true, msg: `New Rep PR: ${reps} reps @ ${wLabel}!` } };
+    }
+    if (est1RM > max1RM + eps && disp1RM > dispMax1RM && weightKg > 0 && (!best1RMPR || est1RM > best1RMPR.val)) {
+      best1RMPR = { val: est1RM, res: { type: '1RM PR', isPR: true, msg: `New Est. 1RM PR: ${disp1RM} ${unitLabel()}!` } };
+    }
+  });
+
+  if (bestWeightPR) return bestWeightPR.res;
+  if (bestRepPR) return bestRepPR.res;
+  if (best1RMPR) return best1RMPR.res;
   return null;
 }
 
@@ -1693,19 +1866,21 @@ function getAllTimePRs() {
         }
         if (sec > map[l.ex].maxSec) { map[l.ex].maxSec = sec; map[l.ex].maxSecDate = l.d; }
       } else {
-        const w = Number(s.w) || 0;
-        const r = Number(s.r) || 0;
-        if (r <= 0 || (kind === 'weighted' && w <= 0)) return;
-        if (!map[l.ex]) {
-          map[l.ex] = { ex: l.ex, kind, maxW: 0, maxWDate: '', maxReps: 0, maxRepsW: 0, maxRepsDate: '', max1RM: 0, max1RMDate: '', maxSec: 0, maxSecDate: '' };
-        }
-        const entry = map[l.ex];
-        const est = calc1RM(w, r);
-        if (w > entry.maxW) { entry.maxW = w; entry.maxWDate = l.d; }
-        if (r > entry.maxReps || (r === entry.maxReps && w > entry.maxRepsW)) {
-          entry.maxReps = r; entry.maxRepsW = w; entry.maxRepsDate = l.d;
-        }
-        if (est > entry.max1RM) { entry.max1RM = est; entry.max1RMDate = l.d; }
+        getSetStages(s).forEach((st) => {
+          const w = Number(st.w) || 0;
+          const r = Number(st.r) || 0;
+          if (r <= 0 || (kind === 'weighted' && w <= 0)) return;
+          if (!map[l.ex]) {
+            map[l.ex] = { ex: l.ex, kind, maxW: 0, maxWDate: '', maxReps: 0, maxRepsW: 0, maxRepsDate: '', max1RM: 0, max1RMDate: '', maxSec: 0, maxSecDate: '' };
+          }
+          const entry = map[l.ex];
+          const est = calc1RM(w, r);
+          if (w > entry.maxW) { entry.maxW = w; entry.maxWDate = l.d; }
+          if (r > entry.maxReps || (r === entry.maxReps && w > entry.maxRepsW)) {
+            entry.maxReps = r; entry.maxRepsW = w; entry.maxRepsDate = l.d;
+          }
+          if (est > entry.max1RM) { entry.max1RM = est; entry.max1RMDate = l.d; }
+        });
       }
     });
   });
@@ -1928,22 +2103,45 @@ function renderExercisePanel(exName, idxInList, listLen) {
           const drawCls = motion.lastCheckedKey === rowKey ? 'is-draw' : '';
           const prCls = motion.lastPRKey === rowKey ? 'pr-flash' : '';
           const rowPR = s.done ? motion.rowPRBadges[rowKey] : null;
+          const isDrop = kind !== 'timed' && sType === 'drop';
+          const drops = isDrop ? getSetDrops(s) : [];
+          const dropVolDisp = isDrop && drops.length ? Math.round(calcSetVolumeDisp(s)) : 0;
           return `
-            <div class="swipe-row" data-swipe-type="set" data-ex="${esc(exName)}" data-idx="${idx}">
-              <div class="swipe-actions">
-                <button type="button" class="swipe-act-btn dup" data-action="dup-set" data-ex="${esc(exName)}" data-idx="${idx}">Dup</button>
-                <button type="button" class="swipe-act-btn del" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}">Del</button>
+            <div class="set-unit">
+              <div class="swipe-row" data-swipe-type="set" data-ex="${esc(exName)}" data-idx="${idx}">
+                <div class="swipe-actions">
+                  <button type="button" class="swipe-act-btn dup" data-action="dup-set" data-ex="${esc(exName)}" data-idx="${idx}">Dup</button>
+                  <button type="button" class="swipe-act-btn del" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}">Del</button>
+                </div>
+                <div class="swipe-content set-grid set-row ${s.done ? 'done' : ''} ${isTarget ? 'target-row' : ''} ${drawCls ? 'is-just-checked' : ''} ${prCls}" data-select-set="${idx}" data-ex="${esc(exName)}">
+                  <button class="set-type-btn ${sType}" data-action="cycle-type" data-ex="${esc(exName)}" data-idx="${idx}" title="Tap to cycle set type (1 / W / D / F)">${setBtnText}</button>
+                  <span class="num muted prev-cell">${prevSet}</span>
+                  <input type="number" inputmode="decimal" step="any" data-set-field="w" data-ex="${esc(exName)}" data-idx="${idx}" value="${toDisplayWeight(s.w)}">
+                  <input ${kind === 'timed' ? 'type="number" inputmode="numeric" min="0" step="1"' : 'type="text" inputmode="numeric" pattern="[0-9]*" step="1" min="0"'} data-set-field="${kind === 'timed' ? 'sec' : 'r'}" data-ex="${esc(exName)}" data-idx="${idx}" value="${val2}">
+                  <button class="rpe-btn ${s.rpe >= 9 ? 'high' : ''}" data-action="cycle-rpe" data-ex="${esc(exName)}" data-idx="${idx}" title="Cycle RPE">${rpeLabel}</button>
+                  <button class="check-btn ${s.done ? 'checked' : ''} ${drawCls}" data-action="toggle-done" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Complete set">${CHECK_SVG}</button>
+                  <button class="del-set-btn" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Delete set">×</button>
+                </div>
+                ${rowPR ? `<div class="set-pr-strip"><span class="pr-row-badge ${rowPR.isBaseline ? 'is-baseline' : ''}">${esc(rowPR.label)}</span></div>` : ''}
               </div>
-              <div class="swipe-content set-grid set-row ${s.done ? 'done' : ''} ${isTarget ? 'target-row' : ''} ${drawCls ? 'is-just-checked' : ''} ${prCls}" data-select-set="${idx}" data-ex="${esc(exName)}">
-                <button class="set-type-btn ${sType}" data-action="cycle-type" data-ex="${esc(exName)}" data-idx="${idx}" title="Tap to cycle set type (1 / W / D / F)">${setBtnText}</button>
-                <span class="num muted prev-cell">${prevSet}</span>
-                <input type="number" inputmode="decimal" step="0.5" data-set-field="w" data-ex="${esc(exName)}" data-idx="${idx}" value="${toDisplayWeight(s.w)}">
-                <input type="number" inputmode="numeric" data-set-field="${kind === 'timed' ? 'sec' : 'r'}" data-ex="${esc(exName)}" data-idx="${idx}" value="${val2}">
-                <button class="rpe-btn ${s.rpe >= 9 ? 'high' : ''}" data-action="cycle-rpe" data-ex="${esc(exName)}" data-idx="${idx}" title="Cycle RPE">${rpeLabel}</button>
-                <button class="check-btn ${s.done ? 'checked' : ''} ${drawCls}" data-action="toggle-done" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Complete set">${CHECK_SVG}</button>
-                <button class="del-set-btn" data-action="del-set" data-ex="${esc(exName)}" data-idx="${idx}" aria-label="Delete set">×</button>
-              </div>
-              ${rowPR ? `<div class="set-pr-strip"><span class="pr-row-badge ${rowPR.isBaseline ? 'is-baseline' : ''}">${esc(rowPR.label)}</span></div>` : ''}
+              <div class="high-rep-hint" data-high-rep="${esc(exName)}|${idx}" ${hasHighRepStage(s, kind) ? '' : 'hidden'}>${hasHighRepStage(s, kind) ? esc(highRepHintText(s)) : ''}</div>
+              ${isDrop ? `
+                <div class="drop-stages-wrap" data-drop-wrap="${esc(exName)}|${idx}">
+                  ${drops.map((d, di) => `
+                    <div class="drop-stage-row">
+                      <span class="drop-stage-lbl num">↳ D${di + 2}</span>
+                      <input type="number" inputmode="decimal" step="any" min="0" data-drop-field="w" data-ex="${esc(exName)}" data-idx="${idx}" data-di="${di}" value="${toDisplayWeight(d.w)}" placeholder="${unitLabel()}" aria-label="Drop ${di + 2} weight">
+                      <span class="drop-stage-x" aria-hidden="true">×</span>
+                      <input type="text" inputmode="numeric" pattern="[0-9]*" step="1" min="0" data-drop-field="r" data-ex="${esc(exName)}" data-idx="${idx}" data-di="${di}" value="${d.r > 0 ? d.r : ''}" placeholder="reps" aria-label="Drop ${di + 2} reps">
+                      <button type="button" class="drop-del-btn" data-action="del-drop" data-ex="${esc(exName)}" data-idx="${idx}" data-di="${di}" aria-label="Remove drop stage ${di + 2}">×</button>
+                    </div>
+                  `).join('')}
+                  <div class="drop-stage-foot">
+                    <button type="button" class="drop-add-btn" data-action="add-drop" data-ex="${esc(exName)}" data-idx="${idx}">+ Drop</button>
+                    ${drops.length ? `<span class="drop-vol-meta num" data-drop-vol="${esc(exName)}|${idx}">Total: ${dropVolDisp.toLocaleString()} ${unitLabel()}</span>` : ''}
+                  </div>
+                </div>
+              ` : ''}
             </div>
           `;
         }).join('');
@@ -2269,7 +2467,7 @@ function viewHistory() {
       ${dayLogs.length
         ? dayLogs.map((l) => {
           const kind = getExKind(l.ex);
-          return `<div class="history-ex-row"><b class="history-ex-name">${esc(l.ex)}</b><div class="muted num">${l.sets.map((s) => `${formatSetShort(s, kind)}${s.rpe ? ` @${s.rpe}` : ''}`).join(' · ')}</div>${l.note ? `<div class="history-ex-note">${esc(l.note)}</div>` : ''}</div>`;
+          return `<div class="history-ex-row"><b class="history-ex-name">${esc(l.ex)}</b><div class="muted num">${l.sets.map((s) => formatSetHtml(s, kind, true)).join(' · ')}</div>${l.note ? `<div class="history-ex-note">${esc(l.note)}</div>` : ''}</div>`;
         }).join('')
         : '<p class="muted">No workouts logged on this date.</p>'}
     </div>
@@ -2327,7 +2525,7 @@ function viewSplits() {
     <div class="row" style="margin-top:8px">
       <select data-change="ex-lib-muscle">
         <option value="ALL">All Muscles</option>
-        ${[...MUSCLES, 'Deadlift'].map((m) => `<option value="${m}" ${ui.exLibMuscle === m ? 'selected' : ''}>${m}</option>`).join('')}
+        ${MUSCLES.map((m) => `<option value="${m}" ${ui.exLibMuscle === m ? 'selected' : ''}>${m}</option>`).join('')}
       </select>
       ${renderSearchExpand('ex-lib', 'Search exercises...', ui.exLibSearch)}
     </div>
@@ -2395,12 +2593,12 @@ function renderSvgChart(pts, unit) {
 
 const CHART_MUSCLE_GROUPS = [
   { name: 'Chest', muscles: ['Chest'] },
-  { name: 'Back', muscles: ['Back', 'Deadlift'] },
+  { name: 'Back', muscles: ['Back'] },
   { name: 'Shoulders', muscles: ['Shoulders'] },
-  { name: 'Legs', muscles: ['Quads', 'Hamstrings', 'Glutes', 'Calves'] },
   { name: 'Biceps', muscles: ['Biceps'] },
   { name: 'Triceps', muscles: ['Triceps'] },
-  { name: 'Core', muscles: ['Abs'] }
+  { name: 'Legs', muscles: ['Legs'] },
+  { name: 'Core', muscles: ['Core'] }
 ];
 const CHART_COLORS_BASE = ['#38bdf8', '#f97316', '#a855f7', '#ec4899', '#14b8a6', '#eab308', '#fb7185'];
 const getChartColors = () => {
@@ -2414,7 +2612,7 @@ function buildMuscleGroupData(group, mode) {
     const m = getMuscle(l.ex);
     if (!group.muscles.includes(m)) return;
     if (getExKind(l.ex) === 'timed') return;
-    const working = l.sets.filter((s) => !isWarmupSet(s) && (Number(s.r) || 0) > 0);
+    const working = l.sets.filter((s) => !isWarmupSet(s) && getSetStages(s).some((st) => (Number(st.r) || 0) > 0));
     if (!working.length) return;
     if (!byEx[l.ex]) byEx[l.ex] = {};
     const existing = byEx[l.ex][l.d] || [];
@@ -2431,24 +2629,27 @@ function buildMuscleGroupData(group, mode) {
     const dates = Object.keys(byEx[exName]).sort();
     const rawPts = dates.map((d) => {
       const sets = byEx[exName][d];
-      let topSet = sets[0];
+      let topSet = null;
       let max1RM = 0;
       let maxVol = 0;
       sets.forEach((s) => {
-        const wDisp = toDisplayWeight(s.w);
-        const r = Number(s.r) || 0;
-        const est = calc1RM(wDisp, r);
-        const vol = wDisp * r;
-        if (est > max1RM) max1RM = est;
-        if (vol > maxVol) maxVol = vol;
-        if ((Number(s.w) || 0) > (Number(topSet.w) || 0) || ((Number(s.w) || 0) === (Number(topSet.w) || 0) && r > (Number(topSet.r) || 0))) {
-          topSet = s;
-        }
+        const setVol = calcSetVolumeDisp(s);
+        if (setVol > maxVol) maxVol = setVol;
+        getSetStages(s).forEach((st) => {
+          const wDisp = toDisplayWeight(st.w);
+          const r = Number(st.r) || 0;
+          if (r <= 0) return;
+          const est = calc1RM(wDisp, r);
+          if (est > max1RM) max1RM = est;
+          if (!topSet || (Number(st.w) || 0) > (Number(topSet.w) || 0) || ((Number(st.w) || 0) === (Number(topSet.w) || 0) && r > (Number(topSet.r) || 0))) {
+            topSet = st;
+          }
+        });
       });
       return {
         date: d,
-        topWDisp: toDisplayWeight(topSet.w),
-        topReps: Number(topSet.r) || 0,
+        topWDisp: topSet ? toDisplayWeight(topSet.w) : 0,
+        topReps: topSet ? (Number(topSet.r) || 0) : 0,
         maxVol: Math.round(maxVol * 10) / 10,
         max1RM: Math.round(max1RM * 10) / 10
       };
@@ -2640,7 +2841,7 @@ function viewProgress() {
     const wkStart = ui.muscleWeek;
     const wkEnd = shiftDays(wkStart, 6);
     const counts = {};
-    [...MUSCLES, 'Deadlift'].forEach((m) => { counts[m] = 0; });
+    MUSCLES.forEach((m) => { counts[m] = 0; });
     state.logs.forEach((l) => {
       if (l.d < wkStart || l.d > wkEnd) return;
       const m = getMuscle(l.ex);
@@ -2672,7 +2873,7 @@ function viewProgress() {
               <div class="row" style="margin-bottom:4px">
                 <span style="font-weight:600">${esc(m)}</span>
                 <span style="display:inline-flex;align-items:center;gap:6px;flex:none">
-                  <span class="num" style="color:${inZone ? 'var(--success)' : isHigh ? 'var(--warning)' : 'var(--muted)'};font-size:13px">${c} sets</span>
+                  <span class="num" style="color:${inZone ? 'var(--success)' : isHigh ? 'var(--warning)' : 'var(--muted)'};font-size:13px">${c} / ${tgt.min}–${tgt.max} sets</span>
                   <span class="drill-hint" aria-hidden="true">›</span>
                 </span>
               </div>
@@ -2926,7 +3127,7 @@ function viewModal() {
           <input id="ex-name" placeholder="Exercise name" value="${esc(editing ? editing.n : '')}">
           <div class="row" style="margin:10px 0">
             <select id="ex-muscle">
-              ${[...MUSCLES, 'Deadlift'].map((m) => `<option ${editing && editing.m === m ? 'selected' : ''}>${m}</option>`).join('')}
+              ${MUSCLES.map((m) => `<option ${editing && editing.m === m ? 'selected' : ''}>${m}</option>`).join('')}
             </select>
             <select id="ex-kind">
               <option value="weighted" ${curKind === 'weighted' ? 'selected' : ''}>Weighted</option>
@@ -2959,7 +3160,7 @@ function viewModal() {
           </div>
           <div class="pill-bar" data-glide-id="picker-muscle" style="margin:4px 0 8px">
             <button class="pill ${ui.exPickerMuscle === 'ALL' ? 'active' : ''}" data-action="picker-muscle" data-m="ALL">All</button>
-            ${[...MUSCLES, 'Deadlift'].map((m) => `<button class="pill ${ui.exPickerMuscle === m ? 'active' : ''}" data-action="picker-muscle" data-m="${m}">${m}</button>`).join('')}
+            ${MUSCLES.map((m) => `<button class="pill ${ui.exPickerMuscle === m ? 'active' : ''}" data-action="picker-muscle" data-m="${m}">${m}</button>`).join('')}
           </div>
           <div id="ex-picker-list" class="picker-list">${renderExPickerItems()}</div>
           <button class="ghost" data-action="close-modal" style="width:100%;margin-top:10px">Close</button>
@@ -3113,7 +3314,7 @@ function viewModal() {
                   <b class="num">${esc(l.d)}</b>
                   <span class="muted num fixed">${l.sets.length} sets</span>
                 </div>
-                <div class="num muted" style="font-size:13px">${l.sets.map((s) => `${formatSetShort(s, kind)}${s.rpe ? ` @${s.rpe}` : ''}`).join(' · ')}</div>
+                <div class="num muted" style="font-size:13px">${l.sets.map((s) => formatSetHtml(s, kind, true)).join(' · ')}</div>
                 ${l.note ? `<div class="muted" style="font-size:12px;margin-top:4px">${esc(l.note)}</div>` : ''}
               </div>
             `).join('') : '<p class="muted">No logged sessions yet for this exercise.</p>'}
@@ -4206,13 +4407,16 @@ function renderActiveDetailModal() {
         }
         rec.working += 1;
         totalWorking += 1;
-        const wD = toDisplayWeight(s.w || 0);
-        const r = Number(s.r) || 0;
-        rec.vol += wD * r;
-        const score = calc1RM(wD, r);
-        if (!rec.bestSet || score > rec.bestSet.score) {
-          rec.bestSet = { wD, r, score, label: formatSetShort(s, getExKind(l.ex)) };
-        }
+        rec.vol += calcSetVolumeDisp(s);
+        getSetStages(s).forEach((st) => {
+          const wD = toDisplayWeight(st.w || 0);
+          const r = Number(st.r) || 0;
+          if (r <= 0) return;
+          const score = calc1RM(wD, r);
+          if (!rec.bestSet || score > rec.bestSet.score) {
+            rec.bestSet = { wD, r, score, label: formatSetShort(s, getExKind(l.ex)) };
+          }
+        });
       });
     });
 
@@ -4333,8 +4537,17 @@ function renderActiveDetailModal() {
       let daySet = null;
       l.sets.forEach((s) => {
         if (isWarmupSet(s)) return;
-        const val = kind === 'timed' ? (Number(s.sec ?? s.r) || 0) : calc1RM(Number(s.w) || 0, Number(s.r) || 0);
-        if (val > dayBest) { dayBest = val; daySet = s; }
+        if (kind === 'timed') {
+          const val = Number(s.sec ?? s.r) || 0;
+          if (val > dayBest) { dayBest = val; daySet = s; }
+          return;
+        }
+        getSetStages(s).forEach((st) => {
+          const r = Number(st.r) || 0;
+          if (r <= 0) return;
+          const val = calc1RM(Number(st.w) || 0, r);
+          if (val > dayBest) { dayBest = val; daySet = s; }
+        });
       });
       if (dayBest > runningBest && daySet) {
         const delta = runningBest > 0 ? dayBest - runningBest : 0;
@@ -4367,7 +4580,7 @@ function renderActiveDetailModal() {
         </div>
         <div class="pr-hero-val">${esc(bestDisp)}</div>
         <div class="muted num" style="font-size:12px;margin-top:4px">
-          ${bestSet ? `Winning set: <b style="color:var(--text)">${esc(formatSetShort(bestSet, kind))}</b>` : 'No working sets recorded yet.'}
+          ${bestSet ? `Winning set: <b style="color:var(--text)">${formatSetHtml(bestSet, kind, false)}</b>` : 'No working sets recorded yet.'}
         </div>
       </div>
 
@@ -4408,7 +4621,7 @@ function renderActiveDetailModal() {
               return `
                 <div class="dm-tl-item">
                   <div class="dm-row-main">
-                    <div class="dm-row-title num">${valStr} <span class="muted" style="font-size:11.5px;font-weight:500">· ${esc(formatSetShort(t.set, kind))}</span></div>
+                    <div class="dm-row-title num">${valStr} <span class="muted" style="font-size:11.5px;font-weight:500">· ${formatSetHtml(t.set, kind, false)}</span></div>
                     <div class="dm-row-meta">${esc(t.date)}</div>
                   </div>
                   <span class="dm-status-badge ${t.delta > 0 ? 'is-trained' : ''}">${esc(dStr)}</span>
@@ -4435,12 +4648,15 @@ function renderActiveDetailModal() {
     let bestW = 0; let best1RM = 0; let bestSetVol = 0;
     exLogs.forEach((l) => l.sets.forEach((s) => {
       if (isWarmupSet(s)) return;
-      const wD = toDisplayWeight(s.w || 0);
-      const r = Number(s.r) || 0;
-      if (wD > bestW) bestW = wD;
-      const e1 = calc1RM(wD, r);
-      if (e1 > best1RM) best1RM = e1;
-      if (wD * r > bestSetVol) bestSetVol = wD * r;
+      const setVol = calcSetVolumeDisp(s);
+      if (setVol > bestSetVol) bestSetVol = setVol;
+      getSetStages(s).forEach((st) => {
+        const wD = toDisplayWeight(st.w || 0);
+        const r = Number(st.r) || 0;
+        if (wD > bestW) bestW = wD;
+        const e1 = calc1RM(wD, r);
+        if (e1 > best1RM) best1RM = e1;
+      });
     }));
 
     const barDisp = state.unit === 'lbs' ? 45 : 20;
@@ -4470,14 +4686,14 @@ function renderActiveDetailModal() {
           <div class="detail-section-title">Last 5 Sessions</div>
           ${exLogs.length ? exLogs.slice(0, 5).map((l) => {
             const working = l.sets.filter((s) => !isWarmupSet(s));
-            const vol = Math.round(working.reduce((a, s) => a + toDisplayWeight(s.w || 0) * (Number(s.r) || 0), 0));
+            const vol = Math.round(working.reduce((a, s) => a + calcSetVolumeDisp(s), 0));
             return `
               <div class="dm-list-row" style="flex-direction:column;align-items:flex-start;gap:4px">
                 <div class="row" style="width:100%">
                   <b class="num">${esc(l.d)}</b>
                   <span class="muted num fixed" style="font-size:11px">Vol: ${vol} ${u}</span>
                 </div>
-                <div class="muted num" style="font-size:12px">${working.map((s) => esc(formatSetShort(s, kind))).join(' · ') || 'Warm-ups only'}</div>
+                <div class="muted num" style="font-size:12px">${working.map((s) => formatSetHtml(s, kind, true)).join(' · ') || 'Warm-ups only'}</div>
               </div>
             `;
           }).join('') : '<div class="muted">No logged sessions for this exercise yet.</div>'}
@@ -4666,7 +4882,7 @@ function renderActiveDetailModal() {
         if (isWarmupSet(s)) return;
         workingSets += 1;
         muscles[m] = (muscles[m] || 0) + 1;
-        volume += (Number(s.r) || 0) * toDisplayWeight(s.w || 0);
+        volume += calcSetVolumeDisp(s);
         if (checkPRs(l.ex, s, l)) prCount += 1;
       });
     });
@@ -4706,7 +4922,12 @@ function renderActiveDetailModal() {
       ${dayLogs.map((l) => {
         const kind = getExKind(l.ex);
         let top1RM = 0;
-        l.sets.forEach((s) => { if (!isWarmupSet(s)) top1RM = Math.max(top1RM, calc1RM(toDisplayWeight(s.w || 0), Number(s.r) || 0)); });
+        l.sets.forEach((s) => {
+          if (isWarmupSet(s)) return;
+          getSetStages(s).forEach((st) => {
+            top1RM = Math.max(top1RM, calc1RM(toDisplayWeight(st.w || 0), Number(st.r) || 0));
+          });
+        });
         return `
           <div class="detail-section">
             <div class="row" style="margin-bottom:8px">
@@ -4719,7 +4940,7 @@ function renderActiveDetailModal() {
               return `
                 <div class="dm-list-row" style="padding:7px 0">
                   <span class="muted num" style="width:42px;flex:none">${isW ? 'W' : `Set ${idx + 1}`}</span>
-                  <span class="num" style="flex:1;font-weight:700">${esc(formatSetShort(s, kind))}${s.rpe ? ` <span class="muted" style="font-weight:500">@${s.rpe}</span>` : ''}</span>
+                  <span class="num" style="flex:1;font-weight:700">${formatSetHtml(s, kind, true)}</span>
                   ${isPR ? '<span class="dm-status-badge is-trained">PR</span>' : isW ? '<span class="dm-status-badge">Warmup</span>' : ''}
                 </div>
               `;
@@ -5039,12 +5260,24 @@ async function exportFile(content, filename, mimeType) {
 }
 
 async function exportCSV() {
-  const rows = [['Date', 'Exercise', 'Set', 'Reps/Sec', 'Weight (kg)', 'Type', 'RPE', 'Note']];
+  const rows = [['Date', 'Exercise', 'Set', 'Reps/Sec', 'Weight (kg)', 'Type', 'RPE', 'Note', 'Drops']];
   state.logs.forEach((l) => {
     const kind = getExKind(l.ex);
     l.sets.forEach((s, i) => {
       const val2 = kind === 'timed' ? (s.sec ?? s.r ?? 0) : s.r;
-      rows.push([l.d, `"${l.ex.replace(/"/g, '""')}"`, i + 1, val2, s.w, s.type || 'working', s.rpe ?? '', `"${(l.note || '').replace(/"/g, '""')}"`]);
+      const drops = getSetDrops(s);
+      const dropStr = drops.length ? drops.map((d) => `${Number(d.w) || 0}x${Number(d.r) || 0}`).join(' -> ') : '';
+      rows.push([
+        l.d,
+        `"${l.ex.replace(/"/g, '""')}"`,
+        i + 1,
+        val2,
+        s.w,
+        s.type || 'working',
+        s.rpe ?? '',
+        `"${(l.note || '').replace(/"/g, '""')}"`,
+        `"${dropStr.replace(/"/g, '""')}"`
+      ]);
     });
   });
   const csv = rows.map((r) => r.join(',')).join('\n');
@@ -5062,7 +5295,7 @@ function buildWorkoutSummary(date) {
     l.sets.forEach((s) => {
       if (isWarmupSet(s)) return;
       workingSets += 1;
-      volume += (s.r || 0) * toDisplayWeight(s.w || 0);
+      volume += calcSetVolumeDisp(s);
       if (checkPRs(l.ex, s, l) && !prs.includes(l.ex)) prs.push(l.ex);
     });
   });
@@ -5461,7 +5694,7 @@ document.addEventListener('click', async (e) => {
       if (existing && existing.sets.length) return;
       const dstLog = getOrCreateLog(targetDate, ex);
       if (srcLog && srcLog.sets.length) {
-        dstLog.sets = srcLog.sets.map((s) => ({ ...s, done: false }));
+        dstLog.sets = srcLog.sets.map(cloneSetForCopy);
       } else if (!dstLog.sets.length) {
         const kind = getExKind(ex);
         dstLog.sets = [{ ...(kind === 'timed' ? { sec: 30, r: 1, w: 0 } : { r: 8, w: kind === 'bodyweight' ? 0 : 20 }), type: 'working', done: false }];
@@ -5608,6 +5841,9 @@ document.addEventListener('click', async (e) => {
     haptic(6);
     log.sets.splice(remIdx, 1);
     if (!log.sets.length && !log.note) state.logs.splice(state.logs.indexOf(log), 1);
+    Object.keys(motion.rowPRBadges).forEach((k) => {
+      if (k.startsWith(`${dt}|${targetEx}|`)) delete motion.rowPRBadges[k];
+    });
     await save();
     return;
   }
@@ -5661,6 +5897,9 @@ document.addEventListener('click', async (e) => {
     list.forEach((ex) => {
       const log = state.logs.find((l) => l.d === dt && l.ex === ex);
       if (log) log.sets.forEach((s) => { s.done = false; });
+      Object.keys(motion.rowPRBadges).forEach((k) => {
+        if (k.startsWith(`${dt}|${ex}|`)) delete motion.rowPRBadges[k];
+      });
     });
     toast(`Unchecked ${checked} set${checked === 1 ? '' : 's'}`);
     await save();
@@ -5774,7 +6013,7 @@ document.addEventListener('click', async (e) => {
       const existing = state.logs.find((l) => l.d === date && l.ex === prevLog.ex);
       if (existing && existing.sets.length) return;
       const log = getOrCreateLog(date, prevLog.ex);
-      log.sets = prevLog.sets.map((s) => ({ ...s, done: false }));
+      log.sets = prevLog.sets.map(cloneSetForCopy);
       const ss = state.supersets?.[lastWeekDate]?.[prevLog.ex];
       if (ss) {
         state.supersets[date] = state.supersets[date] || {};
@@ -5809,7 +6048,7 @@ document.addEventListener('click', async (e) => {
     if (!prev || !prev.sets.length) return;
     const log = getOrCreateLog(ui.activeDate, exName);
     prev.sets.forEach((s) => {
-      log.sets.push({ ...s, done: false });
+      log.sets.push(cloneSetForCopy(s));
     });
     ui.activeSetIdx = log.sets.length - 1;
     toast(`Copied ${prev.sets.length} sets`);
@@ -5826,7 +6065,7 @@ document.addEventListener('click', async (e) => {
       const nextDisp = Math.max(0, Math.round((toDisplayWeight(set.w) + delta) * 10) / 10);
       set.w = fromDisplayWeight(nextDisp);
     } else if (field === 'r') {
-      set.r = Math.max(0, (Number(set.r) || 0) + delta);
+      set.r = Math.max(0, (parseInt(set.r, 10) || 0) + parseInt(delta, 10));
     } else if (field === 'sec') {
       set.sec = Math.max(5, (Number(set.sec ?? set.r) || 0) + delta);
     }
@@ -5949,7 +6188,15 @@ document.addEventListener('click', async (e) => {
     const cur = normalizeSetType(log.sets[idx].type);
     const next = SET_TYPES[(SET_TYPES.indexOf(cur) + 1) % SET_TYPES.length];
     log.sets[idx].type = next;
-    if (next === 'warmup') delete motion.rowPRBadges[`${ui.activeDate}|${exName}|${idx}`];
+    const rowKey = `${ui.activeDate}|${exName}|${idx}`;
+    if (next === 'warmup' || !log.sets[idx].done) {
+      delete motion.rowPRBadges[rowKey];
+    } else {
+      const prDetail = checkPRDetail(exName, log.sets[idx], log);
+      if (prDetail?.isPR) motion.rowPRBadges[rowKey] = { label: `NEW PR · ${prDetail.type}`, isBaseline: false };
+      else if (prDetail?.type === 'Baseline Set') motion.rowPRBadges[rowKey] = { label: 'Baseline Set', isBaseline: true };
+      else delete motion.rowPRBadges[rowKey];
+    }
     await save();
     return;
   }
@@ -5967,12 +6214,49 @@ document.addEventListener('click', async (e) => {
   if (action === 'dup-set') {
     const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
     if (!log || !log.sets[idx]) return;
-    const clone = { ...log.sets[idx], done: false };
+    const clone = cloneSetForCopy(log.sets[idx]);
     log.sets.splice(idx + 1, 0, clone);
     ui.activeSetIdx = idx + 1;
     haptic(10);
     toast('Set duplicated', { duration: 1500 });
     await save();
+    return;
+  }
+  if (action === 'add-drop') {
+    const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
+    if (!log || !log.sets[idx]) return;
+    const s = log.sets[idx];
+    s.type = 'drop';
+    s.drops = Array.isArray(s.drops) ? s.drops : [];
+    s.drops.push(getNextDropStage(s));
+    if (s.done) {
+      const rowKey = `${ui.activeDate}|${exName}|${idx}`;
+      const prDetail = checkPRDetail(exName, s, log);
+      if (prDetail?.isPR) motion.rowPRBadges[rowKey] = { label: `NEW PR · ${prDetail.type}`, isBaseline: false };
+      else if (prDetail?.type === 'Baseline Set') motion.rowPRBadges[rowKey] = { label: 'Baseline Set', isBaseline: true };
+      else delete motion.rowPRBadges[rowKey];
+    }
+    haptic(6);
+    await save();
+    return;
+  }
+  if (action === 'del-drop') {
+    const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
+    const di = Number(btn.dataset.di);
+    if (!log || !log.sets[idx] || !Array.isArray(log.sets[idx].drops)) return;
+    if (di >= 0 && di < log.sets[idx].drops.length) {
+      log.sets[idx].drops.splice(di, 1);
+      if (!log.sets[idx].drops.length) delete log.sets[idx].drops;
+      const rowKey = `${ui.activeDate}|${exName}|${idx}`;
+      if (log.sets[idx].done) {
+        const prDetail = checkPRDetail(exName, log.sets[idx], log);
+        if (prDetail?.isPR) motion.rowPRBadges[rowKey] = { label: `NEW PR · ${prDetail.type}`, isBaseline: false };
+        else if (prDetail?.type === 'Baseline Set') motion.rowPRBadges[rowKey] = { label: 'Baseline Set', isBaseline: true };
+        else delete motion.rowPRBadges[rowKey];
+      }
+      haptic(6);
+      await save();
+    }
     return;
   }
   if (action === 'del-set') {
@@ -6182,7 +6466,7 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'save-ex') {
     const name = $('#ex-name').value.trim();
-    const muscle = $('#ex-muscle').value;
+    const muscle = normalizeMuscleGroup($('#ex-muscle').value);
     const kind = $('#ex-kind').value || 'weighted';
     const restVal = $('#ex-rest').value;
     const restSec = restVal ? Number(restVal) : null;
@@ -6459,8 +6743,7 @@ document.addEventListener('click', async (e) => {
   if (action === 'dm-sess-save-dur') {
     const dt = btn.dataset.date;
     const mins = Math.max(0, Math.min(600, Math.round(Number($('#dm-sess-dur-mins')?.value) || 0)));
-    state.sessions = state.sessions || {};
-    state.sessions[dt] = { ...(state.sessions[dt] || {}), durationSec: mins * 60 };
+    setSessionDurationExact(dt, mins * 60);
     if (ui.detail) ui.detail.editingDur = false;
     toast(`Duration updated (${mins}m)`);
     await save();
@@ -7009,17 +7292,13 @@ function parseCsvLine(line) {
 }
 
 function guessMuscle(exName) {
-  const n = exName.toLowerCase();
-  if (/romanian|rdl|leg curl|hamstring|good morning/.test(n)) return 'Hamstrings';
-  if (/hip thrust|glute/.test(n)) return 'Glutes';
-  if (/calf/.test(n)) return 'Calves';
-  if (/crunch|plank|ab |abs|leg raise|sit-up|situp/.test(n)) return 'Abs';
-  if (/deadlift/.test(n)) return 'Deadlift';
-  if (/squat|leg press|leg ext|lunge|quad/.test(n)) return 'Quads';
+  const n = String(exName || '').toLowerCase();
+  if (/romanian|rdl|leg curl|hamstring|good morning|hip thrust|glute|calf|squat|leg press|leg ext|lunge|quad/.test(n)) return 'Legs';
+  if (/crunch|plank|ab |abs|abdominal|oblique|leg raise|sit-up|situp|core/.test(n)) return 'Core';
   if (/curl/.test(n)) return 'Biceps';
   if (/tricep|pushdown|skull|dip/.test(n)) return 'Triceps';
   if (/overhead|ohp|lateral|rear delt|shoulder|face pull|military/.test(n)) return 'Shoulders';
-  if (/row|pull-up|pullup|pulldown|lat |chin-up|chinup|shrug/.test(n)) return 'Back';
+  if (/deadlift|row|pull-up|pullup|pulldown|lat |chin-up|chinup|shrug/.test(n)) return 'Back';
   if (/bench|chest|fly|pec|push-up|pushup/.test(n)) return 'Chest';
   return 'Chest';
 }
@@ -7037,6 +7316,7 @@ function importStrongHevyCsv(text) {
   const idxType = headers.findIndex((h) => h === 'type' || h === 'set_type');
   const idxRpe = headers.findIndex((h) => h === 'rpe');
   const idxNote = headers.findIndex((h) => h === 'notes' || h === 'note' || h === 'exercise_notes');
+  const idxDrops = headers.findIndex((h) => h === 'drops' || h === 'drop_stages');
   if (idxDate < 0 || idxEx < 0) return -1;
 
   const isLbs = idxW >= 0 && headers[idxW].includes('lb');
@@ -7059,7 +7339,7 @@ function importStrongHevyCsv(text) {
     const canonicalName = exDef.n;
     const rawW = idxW >= 0 ? Math.max(0, Number(cols[idxW]) || 0) : 0;
     const wKg = isLbs ? Math.round((rawW / KG_TO_LB) * 100) / 100 : rawW;
-    const reps = idxR >= 0 ? Math.max(0, Number(cols[idxR]) || 0) : 0;
+    const reps = idxR >= 0 ? parseStoredIntReps(cols[idxR]) : 0;
     const sec = idxSec >= 0 ? Math.max(0, Number(cols[idxSec]) || 0) : 0;
     const rawType = idxType >= 0 ? (cols[idxType] || '').toLowerCase() : 'normal';
     const setType = ['normal', 'working', 'warmup', 'drop', 'dropset', 'failure'].includes(rawType)
@@ -7067,13 +7347,28 @@ function importStrongHevyCsv(text) {
       : 'normal';
     const rpeVal = idxRpe >= 0 && cols[idxRpe] !== '' ? Number(cols[idxRpe]) : NaN;
     const rpe = Number.isFinite(rpeVal) && rpeVal >= 1 && rpeVal <= 10 ? rpeVal : null;
+    const rawDrops = idxDrops >= 0 ? (cols[idxDrops] || '').trim() : '';
+    const parsedDrops = rawDrops
+      ? rawDrops.split(/\s*(?:->|→|,)\s*/).map((part) => {
+          const m = part.match(/^\s*(\d+(?:\.\d+)?)\s*[x×]\s*(\d+)\s*$/i);
+          if (!m) return null;
+          const dw = Number(m[1]);
+          const wDropKg = isLbs ? Math.round((dw / KG_TO_LB) * 100) / 100 : dw;
+          return { w: Math.max(0, wDropKg), r: parseStoredIntReps(m[2]) };
+        }).filter(Boolean)
+      : [];
     const log = getOrCreateLog(rawDate, canonicalName);
     if (exDef.kind === 'timed' && idxSec < 0 && reps > 0) {
       log.sets.push({ sec: reps, r: 1, w: wKg, type: setType, rpe, done: true });
     } else if (sec > 0 && reps === 0) {
       log.sets.push({ sec, r: 1, w: wKg, type: setType, rpe, done: true });
     } else {
-      log.sets.push({ r: reps, w: wKg, type: setType, rpe, done: true });
+      const entry = { r: reps, w: wKg, type: setType, rpe, done: true };
+      if (parsedDrops.length) {
+        entry.type = 'drop';
+        entry.drops = parsedDrops;
+      }
+      log.sets.push(entry);
     }
     if (idxNote >= 0 && cols[idxNote] && !log.note) log.note = cols[idxNote];
     addedSets += 1;
@@ -7082,6 +7377,10 @@ function importStrongHevyCsv(text) {
 }
 
 document.addEventListener('change', async (e) => {
+  if (e.target.dataset?.setField === 'r' || e.target.dataset?.dropField === 'r') {
+    const clean = sanitizeRepsInput(e.target.value);
+    if (e.target.value !== clean) e.target.value = clean;
+  }
   if (e.target.id === 'hero-dup-date' && ui.detail) {
     ui.detail.dupDate = e.target.value;
     return;
@@ -7349,6 +7648,29 @@ document.addEventListener('input', async (e) => {
     ui.draftSplit.days[Number(e.target.dataset.idx)].n = e.target.value;
   }
 
+  const dropField = e.target.dataset.dropField;
+  if (dropField) {
+    const exName = e.target.dataset.ex;
+    const idx = Number(e.target.dataset.idx);
+    const di = Number(e.target.dataset.di);
+    const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
+    if (log && log.sets[idx] && Array.isArray(log.sets[idx].drops) && log.sets[idx].drops[di]) {
+      if (dropField === 'w') log.sets[idx].drops[di].w = Math.max(0, fromDisplayWeight(e.target.value));
+      if (dropField === 'r') {
+        const clean = sanitizeRepsInput(e.target.value);
+        if (e.target.value !== clean) e.target.value = clean;
+        log.sets[idx].drops[di].r = Math.max(0, parseInt(clean, 10) || 0);
+        syncHighRepWarningDOM(exName, idx, log.sets[idx]);
+      }
+      const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/(["\\])/g, '\\$1'));
+      const volEl = document.querySelector(`[data-drop-vol="${escSel(`${exName}|${idx}`)}"]`);
+      if (volEl) volEl.textContent = `Total: ${Math.round(calcSetVolumeDisp(log.sets[idx])).toLocaleString()} ${unitLabel()}`;
+      await DB.set(state);
+      scheduleAutoBackup();
+    }
+    return;
+  }
+
   const setField = e.target.dataset.setField;
   if (setField) {
     const exName = e.target.dataset.ex;
@@ -7356,8 +7678,18 @@ document.addEventListener('input', async (e) => {
     const log = state.logs.find((l) => l.d === ui.activeDate && l.ex === exName);
     if (log && log.sets[idx]) {
       if (setField === 'w') log.sets[idx].w = Math.max(0, fromDisplayWeight(e.target.value));
-      if (setField === 'r') log.sets[idx].r = Math.max(0, Number(e.target.value) || 0);
+      if (setField === 'r') {
+        const clean = sanitizeRepsInput(e.target.value);
+        if (e.target.value !== clean) e.target.value = clean;
+        log.sets[idx].r = Math.max(0, parseInt(clean, 10) || 0);
+        syncHighRepWarningDOM(exName, idx, log.sets[idx]);
+      }
       if (setField === 'sec') log.sets[idx].sec = Math.max(0, Number(e.target.value) || 0);
+      if (isDropSet(log.sets[idx]) && getSetDrops(log.sets[idx]).length) {
+        const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/(["\\])/g, '\\$1'));
+        const volEl = document.querySelector(`[data-drop-vol="${escSel(`${exName}|${idx}`)}"]`);
+        if (volEl) volEl.textContent = `Total: ${Math.round(calcSetVolumeDisp(log.sets[idx])).toLocaleString()} ${unitLabel()}`;
+      }
       await DB.set(state);
       scheduleAutoBackup();
     }
@@ -7418,11 +7750,24 @@ function migrateState(s) {
   if (!s.protein.logs || typeof s.protein.logs !== 'object') s.protein.logs = {};
   if (!Array.isArray(s.protein.presets)) s.protein.presets = DEFAULT_PROTEIN_PRESETS.map((p) => ({ ...p }));
   if (!s.cloudSync || typeof s.cloudSync !== 'object') s.cloudSync = { url: '' };
-  s.logs = s.logs.filter((l) => l && typeof l.d === 'string' && typeof l.ex === 'string').map((l) => ({
-    ...l,
-    sets: Array.isArray(l.sets) ? l.sets : [],
-    note: typeof l.note === 'string' ? l.note : ''
-  }));
+  s.logs = s.logs.filter((l) => l && typeof l.d === 'string' && typeof l.ex === 'string').map((l) => {
+    const out = {
+      ...l,
+      sets: Array.isArray(l.sets) ? l.sets.filter((st) => st && typeof st === 'object').map((st) => {
+        const copy = { ...st };
+        if (copy.r != null) copy.r = Math.max(0, parseInt(copy.r, 10) || 0);
+        if (!Array.isArray(st.drops)) return copy;
+        const cleanDrops = st.drops.map(normalizeDropStage).filter(Boolean);
+        if (cleanDrops.length) copy.drops = cleanDrops;
+        else delete copy.drops;
+        return copy;
+      }) : [],
+      note: typeof l.note === 'string' ? l.note : ''
+    };
+    if (typeof out.m === 'string' && out.m.trim()) out.m = normalizeMuscleGroup(out.m);
+    if (typeof out.muscle === 'string' && out.muscle.trim()) out.muscle = normalizeMuscleGroup(out.muscle);
+    return out;
+  });
   s.sp = s.sp.filter((sp) => sp && typeof sp.n === 'string').map((sp) => ({
     ...sp,
     days: Array.isArray(sp.days) ? sp.days.filter((d) => d && typeof d.n === 'string').map((d) => ({
@@ -7430,12 +7775,23 @@ function migrateState(s) {
       e: Array.isArray(d.e) ? d.e : []
     })) : []
   }));
-  s.ex = (Array.isArray(s.ex) ? s.ex : []).filter((e) => e && typeof e.n === 'string' && e.n.trim()).map((e) => ({
-    ...e,
-    m: e.m || guessMuscle(e.n),
-    kind: e.kind || (DEFAULT_BODYWEIGHT.has(e.n) ? 'bodyweight' : 'weighted'),
-    restSec: e.restSec ?? null
-  }));
+  s.ex = (Array.isArray(s.ex) ? s.ex : []).filter((e) => e && typeof e.n === 'string' && e.n.trim()).map((e) => {
+    const next = {
+      ...e,
+      m: normalizeMuscleGroup(e.m || guessMuscle(e.n)),
+      kind: e.kind || (DEFAULT_BODYWEIGHT.has(e.n) ? 'bodyweight' : 'weighted'),
+      restSec: e.restSec ?? null
+    };
+    if (Array.isArray(e.secondaryMuscles)) {
+      next.secondaryMuscles = [...new Set(e.secondaryMuscles.map(normalizeMuscleGroup).filter((m) => m && m !== next.m))];
+    }
+    return next;
+  });
+  if (typeof ui !== 'undefined') {
+    if (ui.exLibMuscle && ui.exLibMuscle !== 'ALL' && !CANONICAL_MUSCLE_SET.has(ui.exLibMuscle)) ui.exLibMuscle = normalizeMuscleGroup(ui.exLibMuscle);
+    if (ui.exPickerMuscle && ui.exPickerMuscle !== 'ALL' && !CANONICAL_MUSCLE_SET.has(ui.exPickerMuscle)) ui.exPickerMuscle = normalizeMuscleGroup(ui.exPickerMuscle);
+  }
+  migrateMuscleTargets();
   return s;
 }
 
@@ -7472,14 +7828,31 @@ function setupFluidInteractions() {
     });
   }, { passive: true });
 
-  // 2. Keyboard QoL: Escape closes modal, Enter submits custom protein
+  // 2. Keyboard QoL: Escape closes modal, Enter submits custom protein, block non-digit keys in rep inputs
   document.addEventListener('keydown', (e) => {
+    if (e.target.matches?.('[data-set-field="r"], [data-drop-field="r"]') && ['.', ',', '-', '+', 'e', 'E'].includes(e.key)) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === 'Escape' && ui.modal) {
       closeModalSmooth();
     } else if (e.key === 'Enter' && e.target.id === 'protein-custom') {
       const addBtn = $('[data-action="add-protein-custom"]');
       if (addBtn) addBtn.click();
     }
+  });
+
+  // 2a. Strip non-digits when pasting into integer-only rep inputs
+  document.addEventListener('paste', (e) => {
+    if (!e.target.matches?.('[data-set-field="r"], [data-drop-field="r"]')) return;
+    e.preventDefault();
+    const raw = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+    const digits = sanitizeRepsInput(raw);
+    const input = e.target;
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    input.value = sanitizeRepsInput(input.value.slice(0, start) + digits + input.value.slice(end));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
   // 2b. Browser popstate closes open DetailModal / Summary sheet instead of leaving app

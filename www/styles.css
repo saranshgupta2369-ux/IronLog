@@ -2739,26 +2739,20 @@ nav#nav button.active svg {
 }
 
 .muscle-pill.mg-chest { background: rgba(244, 63, 94, 0.14); color: #fb7185; }
-.muscle-pill.mg-back, .muscle-pill.mg-deadlift { background: rgba(56, 189, 248, 0.14); color: #38bdf8; }
+.muscle-pill.mg-back { background: rgba(56, 189, 248, 0.14); color: #38bdf8; }
 .muscle-pill.mg-shoulders { background: rgba(167, 139, 250, 0.15); color: #c4b5fd; }
 .muscle-pill.mg-biceps { background: rgba(251, 146, 60, 0.15); color: #fdba74; }
 .muscle-pill.mg-triceps { background: rgba(250, 204, 21, 0.14); color: #fde047; }
-.muscle-pill.mg-quads { background: rgba(52, 211, 153, 0.14); color: #34d399; }
-.muscle-pill.mg-hamstrings { background: rgba(45, 212, 191, 0.14); color: #5eead4; }
-.muscle-pill.mg-glutes { background: rgba(232, 121, 249, 0.14); color: #e879f9; }
-.muscle-pill.mg-calves { background: rgba(129, 140, 248, 0.15); color: #a5b4fc; }
-.muscle-pill.mg-abs { background: rgba(163, 230, 53, 0.14); color: #a3e635; }
+.muscle-pill.mg-legs { background: rgba(52, 211, 153, 0.14); color: #34d399; }
+.muscle-pill.mg-core { background: rgba(163, 230, 53, 0.14); color: #a3e635; }
 
 :root.light .muscle-pill.mg-chest { color: #e11d48; }
-:root.light .muscle-pill.mg-back, :root.light .muscle-pill.mg-deadlift { color: #0284c7; }
+:root.light .muscle-pill.mg-back { color: #0284c7; }
 :root.light .muscle-pill.mg-shoulders { color: #7c3aed; }
 :root.light .muscle-pill.mg-biceps { color: #ea580c; }
 :root.light .muscle-pill.mg-triceps { color: #b45309; }
-:root.light .muscle-pill.mg-quads { color: #059669; }
-:root.light .muscle-pill.mg-hamstrings { color: #0d9488; }
-:root.light .muscle-pill.mg-glutes { color: #a21caf; }
-:root.light .muscle-pill.mg-calves { color: #4f46e5; }
-:root.light .muscle-pill.mg-abs { color: #4d7c0f; }
+:root.light .muscle-pill.mg-legs { color: #059669; }
+:root.light .muscle-pill.mg-core { color: #4d7c0f; }
 
 /* Set Check-Off Row Flash Highlight */
 .set-row.is-just-checked {
@@ -4802,6 +4796,155 @@ button.dm-list-row:active {
 /* Ensure detail modal & summary backdrop sit cleanly above dock nav & floating macro pill */
 .modal-backdrop.is-detail {
   z-index: 40;
+}
+
+/* Multi-Stage Drop Set Sub-List & Badge */
+.set-unit {
+  display: flex;
+  flex-direction: column;
+}
+
+.drop-stages-wrap {
+  margin: 2px 6px 8px 18px;
+  padding: 6px 8px 6px 10px;
+  border-left: 2px solid var(--accent);
+  border-radius: 0 12px 12px 0;
+  background: rgba(var(--accent-rgb), 0.045);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+:root.light .drop-stages-wrap {
+  background: rgba(var(--accent-rgb), 0.055);
+}
+
+.drop-stage-row {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 12px minmax(0, 1fr) 26px;
+  align-items: center;
+  gap: 6px;
+}
+
+.drop-stage-lbl {
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--accent);
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.drop-stage-row input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 4px 8px;
+  border-radius: 9px;
+  font-size: 13px;
+  text-align: center;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: none;
+}
+
+.drop-stage-x {
+  text-align: center;
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.drop-del-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: none;
+}
+
+.drop-del-btn:active {
+  background: rgba(255, 92, 92, 0.14);
+  color: var(--danger);
+}
+
+.drop-stage-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 1px;
+}
+
+.drop-add-btn {
+  padding: 4px 10px;
+  border: 1px dashed rgba(var(--accent-rgb), 0.45);
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.2;
+  box-shadow: none;
+}
+
+.drop-add-btn:active {
+  background: rgba(var(--accent-rgb), 0.14);
+}
+
+.drop-vol-meta {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.set-drop-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 5px;
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1;
+  color: #60a5fa;
+  background: rgba(96, 165, 250, 0.14);
+  vertical-align: middle;
+}
+
+:root.light .set-drop-badge {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+}
+
+.high-rep-hint {
+  margin: 2px 6px 4px 18px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.11);
+  color: var(--warning);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.high-rep-hint[hidden] {
+  display: none;
+}
+
+[data-set-field="r"],
+[data-drop-field="r"] {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Respect Reduced Motion */
