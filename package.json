@@ -2,6 +2,9 @@
   "name": "ironlog",
   "version": "1.0.0",
   "private": true,
+  "scripts": {
+    "build:firebase": "esbuild src/lib/firebase.js --bundle --minify --format=iife --platform=browser --target=es2020 --outfile=www/firebase-bundle.js"
+  },
   "dependencies": {
     "@capacitor/android": "^6.1.0",
     "@capacitor/app": "^6.0.0",
@@ -10,6 +13,10 @@
     "@capacitor/filesystem": "^6.0.0",
     "@capacitor/local-notifications": "^6.0.0",
     "@capacitor/share": "^6.0.0",
-    "@capacitor/status-bar": "^6.0.0"
+    "@capacitor/status-bar": "^6.0.0",
+    "firebase": "^13.5.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

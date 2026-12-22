@@ -1050,6 +1050,7 @@ function closeModalSmooth(fromPopstate = false) {
     ui.swapSearch = '';
     ui.proteinManage = false;
     unlockModalScroll();
+    if (typeof syncSquadListenerLifecycle === 'function') syncSquadListenerLifecycle();
   };
   if (hadDetailHistory) {
     try { history.back(); } catch { /* ignore */ }
@@ -1203,6 +1204,7 @@ function switchTab(nextTab, animate = true, needsRender = false) {
     syncTabTrack(animate, 0);
     return;
   }
+  const prevTab = ui.tab;
   if (motion.openSwipe) {
     const sc = motion.openSwipe.querySelector('.swipe-content');
     if (sc) sc.style.transform = '';
@@ -1211,6 +1213,12 @@ function switchTab(nextTab, animate = true, needsRender = false) {
   }
   ui.tab = nextTab;
   haptic(8);
+  if (prevTab === 'workout' && nextTab !== 'workout' && typeof flushHistoryEditSyncIfChanged === 'function') {
+    flushHistoryEditSyncIfChanged();
+  }
+  if (typeof syncSquadListenerLifecycle === 'function') {
+    syncSquadListenerLifecycle();
+  }
 
   const nextPanel = getTabPanel(nextTab);
   if (needsRender || !nextPanel) {
@@ -2815,6 +2823,1761 @@ function renderMuscleGroupCard(groupData, mode) {
   `;
 }
 
+// --- Squad Auth & Firestore Data Model (Email/Password + Spark $0, Offline-First) ---
+const SQUAD_SETTINGS_GEAR_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+
+const squadAuth = {
+  user: null,
+  authReady: false,
+  unsubscribe: null,
+  mode: 'signin', // 'signin' | 'signup'
+  email: '',
+  password: '',
+  displayName: '',
+  showPassword: false,
+  busy: false,
+  error: '',
+  notice: '',
+  settingsError: '',
+  settingsNotice: '',
+  // Firestore pointer & squad state (never persisted into IronLog local backup JSON)
+  pointerForUid: null,
+  pointerLoaded: false,
+  pointerLoading: false,
+  pointerError: '',
+  avatarColor: null,
+  profileDraftName: null, // null = untouched (falls back to saved displayName); '' = user cleared input
+  profileDraftColor: null,
+  confirmLeave: false,
+  groupCode: null,
+  group: null, // { name, code, createdBy, createdAt }
+  createName: '',
+  joinCode: '',
+  createError: '',
+  joinError: '',
+  squadBusy: false,
+  squadBusyAction: '', // 'create' | 'join' | 'sync' | 'save-profile' | 'leave' | ''
+  squadError: '',
+  squadNotice: '',
+  lastSyncedAt: 0,
+  // Low-write cache & offline auto-sync state
+  pendingSync: false,
+  autoSyncInFlight: false,
+  syncEpoch: 0,
+  reconnectTimer: null,
+  editingHistoryDate: null,
+  editingHistorySnapshot: '',
+  // Real-time leaderboard state
+  membersUnsub: null,
+  membersForCode: null, // currently subscribed listener groupCode
+  membersCacheCode: null, // groupCode matching cached `members` array (survives tab switches)
+  members: [],
+  membersLoaded: false,
+  membersFromCache: false,
+  membersError: '',
+  rankMetric: 'volume', // 'volume' | 'streak' | 'prs'
+  selectedPREx: ''
+};
+
+const SQUAD_CACHE_KEY = 'ironlog_squad_cache_v1';
+
+function loadSquadCache(uid) {
+  if (!uid) return null;
+  try {
+    const raw = localStorage.getItem(SQUAD_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.uid !== uid) return null;
+    return {
+      uid,
+      groupCode: parsed.groupCode || null,
+      groupName: typeof parsed.groupName === 'string' ? parsed.groupName : '',
+      groupCreatedBy: typeof parsed.groupCreatedBy === 'string' ? parsed.groupCreatedBy : '',
+      groupCreatedAt: Number(parsed.groupCreatedAt) || 0,
+      displayName: typeof parsed.displayName === 'string' ? parsed.displayName : '',
+      avatarColor: typeof parsed.avatarColor === 'string' ? parsed.avatarColor : '',
+      pendingSync: Boolean(parsed.pendingSync),
+      lastSyncedAt: Number(parsed.lastSyncedAt) || 0,
+      updatedAt: Number(parsed.updatedAt) || 0
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveSquadCache() {
+  const uid = squadAuth.user?.uid;
+  if (!uid) return;
+  try {
+    localStorage.setItem(SQUAD_CACHE_KEY, JSON.stringify({
+      uid,
+      groupCode: squadAuth.groupCode || null,
+      groupName: squadAuth.group?.name || '',
+      groupCreatedBy: squadAuth.group?.createdBy || '',
+      groupCreatedAt: Number(squadAuth.group?.createdAt) || 0,
+      displayName: squadAuth.user?.displayName || '',
+      avatarColor: squadAuth.avatarColor || '',
+      pendingSync: Boolean(squadAuth.pendingSync),
+      lastSyncedAt: Number(squadAuth.lastSyncedAt) || 0,
+      updatedAt: Date.now()
+    }));
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
+function clearSquadCache() {
+  try {
+    localStorage.removeItem(SQUAD_CACHE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function hasLocalWorkouts() {
+  return Array.isArray(state?.logs) && state.logs.some((l) => Array.isArray(l?.sets) && l.sets.length > 0);
+}
+
+function buildDayLogsFingerprint(dateStr) {
+  if (!dateStr || !Array.isArray(state?.logs)) return '[]';
+  const rows = state.logs
+    .filter((l) => l && l.d === dateStr)
+    .map((l) => ({
+      ex: l.ex,
+      sets: (l.sets || []).map((s) => ({
+        t: s.type || '',
+        tag: s.tag || '',
+        w: Number(s.w) || 0,
+        r: Number(s.r) || 0,
+        drops: Array.isArray(s.drops) ? s.drops.map((d) => [Number(d.w) || 0, Number(d.r) || 0]) : []
+      }))
+    }))
+    .sort((a, b) => a.ex.localeCompare(b.ex));
+  return JSON.stringify(rows);
+}
+
+function refreshSquadOfflineNoteDOM() {
+  const noteEl = $('#squad-offline-sync-note');
+  const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+  const show = !online || squadAuth.pendingSync;
+  if (noteEl) {
+    noteEl.hidden = !show;
+    if (show) {
+      noteEl.textContent = !online
+        ? 'Offline — will sync when connected'
+        : 'Pending sync — will sync when connected';
+    }
+  }
+}
+
+async function triggerSquadAutoSync(reason = 'manual') {
+  if (!squadAuth.user || !squadAuth.groupCode) return;
+  squadAuth.syncEpoch = (squadAuth.syncEpoch || 0) + 1;
+  const myEpoch = squadAuth.syncEpoch;
+  const targetCode = squadAuth.groupCode;
+  const targetUid = squadAuth.user.uid;
+  const fb = getSquadFirebase();
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (!fb || !fb.ready || !isOnline) {
+    squadAuth.pendingSync = true;
+    saveSquadCache();
+    refreshSquadOfflineNoteDOM();
+    return;
+  }
+  if (squadAuth.autoSyncInFlight) {
+    squadAuth.pendingSync = true;
+    saveSquadCache();
+    return;
+  }
+  squadAuth.autoSyncInFlight = true;
+  let needsFollowupFlush = false;
+  try {
+    const profile = { displayName: squadAuth.user.displayName, avatarColor: getSquadAvatarColor() };
+    const stats = computeSquadMemberStats(profile);
+    const member = await fb.syncMemberStats(targetCode, stats, profile);
+    if (squadAuth.user?.uid !== targetUid || squadAuth.groupCode !== targetCode) return;
+    squadAuth.lastSyncedAt = member.updatedAt;
+    if (squadAuth.syncEpoch === myEpoch) {
+      squadAuth.pendingSync = false;
+    } else {
+      squadAuth.pendingSync = true;
+      needsFollowupFlush = true;
+    }
+    const ownIdx = squadAuth.members.findIndex((m) => m.uid === targetUid);
+    if (ownIdx >= 0) squadAuth.members[ownIdx] = member;
+    saveSquadCache();
+    refreshSquadOfflineNoteDOM();
+    if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') render();
+    else if (ui.tab === 'progress' && ui.progressSub === 'squad') {
+      const activeInInput = document.activeElement?.closest?.('#squad-create-form, #squad-join-form, #squad-profile-input, #squad-pr-ex-select');
+      if (!activeInInput && reason !== 'sign-in') refreshSquadPanelOnly();
+    }
+  } catch {
+    if (squadAuth.user?.uid !== targetUid || squadAuth.groupCode !== targetCode) return;
+    // Silent offline/transient failure: never interrupt workout logging
+    squadAuth.pendingSync = true;
+    saveSquadCache();
+    refreshSquadOfflineNoteDOM();
+  } finally {
+    squadAuth.autoSyncInFlight = false;
+    if (needsFollowupFlush && squadAuth.user?.uid === targetUid && squadAuth.groupCode === targetCode) {
+      triggerSquadAutoSync('followup');
+    }
+  }
+}
+
+function flushHistoryEditSyncIfChanged() {
+  const dt = squadAuth.editingHistoryDate;
+  if (!dt) return;
+  const prevSnap = squadAuth.editingHistorySnapshot;
+  squadAuth.editingHistoryDate = null;
+  squadAuth.editingHistorySnapshot = '';
+  if (buildDayLogsFingerprint(dt) !== prevSnap) {
+    triggerSquadAutoSync('history-edit');
+  }
+}
+
+function isSquadScreenActive() {
+  if (typeof document !== 'undefined' && document.hidden) return false;
+  const onSquadTab = ui.tab === 'progress' && ui.progressSub === 'squad';
+  const onSquadModal = ui.modal === 'detail' && (ui.detail?.type === 'squad-settings' || ui.detail?.type === 'squad-friend');
+  return Boolean(onSquadTab || onSquadModal);
+}
+
+function syncSquadListenerLifecycle() {
+  if (squadAuth.user && squadAuth.groupCode && isSquadScreenActive()) {
+    ensureSquadMembersListener(squadAuth.groupCode);
+  } else {
+    stopSquadMembersListener(false);
+  }
+}
+
+function getSquadFirebase() {
+  return window.IronLogFirebase || null;
+}
+
+function getSquadInitials(name, email) {
+  const src = String(name || email || 'IL').trim();
+  const parts = src.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return src.slice(0, 2).toUpperCase();
+}
+
+function getSquadAvatarColor() {
+  if (squadAuth.avatarColor) return squadAuth.avatarColor;
+  return (getActiveAccentHex() || '#F97316').toUpperCase();
+}
+
+function getSquadColorSwatches() {
+  const fb = getSquadFirebase();
+  const accent = (getActiveAccentHex() || '#F97316').toUpperCase();
+  const palette = Array.isArray(fb?.AVATAR_PALETTE)
+    ? fb.AVATAR_PALETTE
+    : ['#F97316', '#3B82F6', '#10B981', '#8B5CF6', '#EF4444', '#14B8A6', '#EAB308', '#EC4899'];
+  const seen = new Set();
+  const out = [];
+  [accent, ...palette].forEach((hex) => {
+    const up = String(hex || '').trim().toUpperCase();
+    if (/^#[0-9A-F]{6}$/.test(up) && !seen.has(up)) {
+      seen.add(up);
+      out.push(up);
+    }
+  });
+  return out;
+}
+
+function getSquadDraftColor() {
+  return (squadAuth.profileDraftColor || getSquadAvatarColor()).toUpperCase();
+}
+
+function getSquadDraftName() {
+  if (squadAuth.profileDraftName != null) return squadAuth.profileDraftName;
+  return squadAuth.user?.displayName || '';
+}
+
+// --- Section 2.1 Stats Calculation Engine (kg-normalized, aligned with IronLog) ---
+function getISOWeekKey(dateStr = today()) {
+  const safeStr = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '')) ? String(dateStr) : today();
+  const parts = safeStr.split('-').map(Number);
+  const y = parts[0] || 1970;
+  const m = parts[1] || 1;
+  const dayOfMonth = parts[2] || 1;
+  const d = new Date(Date.UTC(y, m - 1, dayOfMonth));
+  const isoDay = d.getUTCDay() || 7; // Mon=1 .. Sun=7
+  d.setUTCDate(d.getUTCDate() + 4 - isoDay);
+  const isoYear = d.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
+  return `${isoYear}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+function normalizeExerciseKey(exName) {
+  return String(exName || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function formatExerciseDisplayName(normalizedKey) {
+  return toTitleCase(normalizedKey);
+}
+
+function calcEpley1RMKg(weightKg, reps) {
+  const w = Number(weightKg);
+  const r = Math.trunc(Number(reps));
+  if (!Number.isFinite(w) || !Number.isFinite(r) || r <= 0 || w <= 0) return 0;
+  if (r === 1) return Math.round(w * 10) / 10;
+  return Math.round(w * (1 + r / 30) * 10) / 10;
+}
+
+function isSquadWarmupSet(s) {
+  return isWarmupSet(s) || String(s?.tag || '').toUpperCase() === 'W';
+}
+
+function isSquadDropSet(s) {
+  return isDropSet(s) || String(s?.tag || '').toUpperCase() === 'D';
+}
+
+function getSquadSetStages(s) {
+  const toFinPos = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const primary = {
+    w: toFinPos(s?.w),
+    r: parseStoredIntReps(s?.r)
+  };
+  if (!isSquadDropSet(s) || !Array.isArray(s?.drops)) return [primary];
+  const extras = s.drops
+    .filter((d) => d && typeof d === 'object')
+    .map((d) => ({
+      w: toFinPos(d.w ?? d.weight),
+      r: parseStoredIntReps(d.r ?? d.reps)
+    }));
+  return [primary, ...extras];
+}
+
+function getEffectiveWeeklyStats(member, currentWeekKey = getISOWeekKey(today())) {
+  const isCurrent = member?.weekKey === currentWeekKey;
+  const vol = Number(member?.weeklyVolume);
+  return {
+    weeklyVolume: isCurrent && Number.isFinite(vol) && vol > 0 ? vol : 0,
+    weeklySets: isCurrent ? Math.max(0, Math.round(Number(member?.weeklySets) || 0)) : 0,
+    weeklyWorkouts: isCurrent ? Math.max(0, Math.round(Number(member?.weeklyWorkouts) || 0)) : 0,
+    isStale: !isCurrent
+  };
+}
+
+function computeSquadMemberStats(profile = {}) {
+  const todayStr = today();
+  const wkStart = weekStart(todayStr);
+  const wkEnd = shiftDays(wkStart, 6);
+  const weekKey = getISOWeekKey(todayStr);
+
+  const allDates = new Set();
+  const weekDates = new Set();
+  let latestDate = '';
+  let weeklyVolume = 0;
+  let weeklySets = 0;
+  const prMap = {};
+
+  (state?.logs || []).forEach((l) => {
+    if (!l || typeof l.d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(l.d) || typeof l.ex !== 'string' || !Array.isArray(l.sets) || !l.sets.length) return;
+    allDates.add(l.d);
+    if (l.d > latestDate) latestDate = l.d;
+    const inWeek = l.d >= wkStart && l.d <= wkEnd;
+    if (inWeek) weekDates.add(l.d);
+
+    const kind = getExKind(l.ex);
+    const normKey = normalizeExerciseKey(l.ex);
+
+    l.sets.forEach((s) => {
+      if (!s || typeof s !== 'object') return;
+      if (isSquadWarmupSet(s)) return;
+      if (inWeek) weeklySets += 1;
+      if (kind === 'timed') return;
+
+      getSquadSetStages(s).forEach((st) => {
+        if (st.w <= 0 || st.r <= 0) return;
+        if (inWeek) weeklyVolume += st.w * st.r;
+
+        if (!normKey) return;
+        const e1rm = calcEpley1RMKg(st.w, st.r);
+        if (e1rm <= 0) return;
+        const prev = prMap[normKey];
+        if (!prev || e1rm > prev.e1rm || (e1rm === prev.e1rm && l.d > prev.date)) {
+          prMap[normKey] = {
+            name: formatExerciseDisplayName(normKey),
+            e1rm,
+            weight: Math.round(st.w * 100) / 100,
+            reps: st.r,
+            date: l.d
+          };
+        }
+      });
+    });
+  });
+
+  const sortedPRs = Object.entries(prMap).sort((a, b) => {
+    if (b[1].e1rm !== a[1].e1rm) return b[1].e1rm - a[1].e1rm;
+    if (b[1].date !== a[1].date) return b[1].date.localeCompare(a[1].date);
+    return a[0].localeCompare(b[0]);
+  });
+  const topPRs = {};
+  sortedPRs.slice(0, 50).forEach(([k, v]) => {
+    topPRs[k] = v;
+  });
+
+  let lastWorkoutAt = 0;
+  if (latestDate) {
+    const sess = state?.sessions?.[latestDate];
+    if (Number(sess?.completedAt) > 0) lastWorkoutAt = Math.trunc(Number(sess.completedAt));
+    else if (Number(sess?.startedAt) > 0) lastWorkoutAt = Math.trunc(Number(sess.startedAt));
+    else {
+      const parsedMs = new Date(`${latestDate}T12:00:00`).getTime();
+      lastWorkoutAt = Number.isFinite(parsedMs) ? Math.trunc(parsedMs) : 0;
+    }
+  }
+
+  const goal = Math.min(7, Math.max(1, Math.round(Number(detailPrefs?.weeklyGoal) || 1)));
+  const currentStreak = Math.max(0, Math.round(Number(computeStreakStats(goal)?.current) || 0));
+
+  return {
+    displayName: profile.displayName || squadAuth.user?.displayName || 'Lifter',
+    avatarColor: profile.avatarColor || getSquadAvatarColor(),
+    weeklyVolume: Math.max(0, Math.round(weeklyVolume * 10) / 10),
+    weeklySets: Math.max(0, Math.round(weeklySets)),
+    weeklyWorkouts: weekDates.size,
+    currentStreak,
+    totalWorkouts: allDates.size,
+    topPRs,
+    weekKey,
+    lastWorkoutAt
+  };
+}
+
+function formatSquadWeightKg(kg, decimals = 1) {
+  const val = toDisplayWeight(kg);
+  const rounded = decimals === 0 ? Math.round(val) : Math.round(val * 10) / 10;
+  return `${decimals === 0 ? rounded.toLocaleString() : rounded.toFixed(1)} ${unitLabel()}`;
+}
+
+function formatSquadDeltaKg(myKg, friendKg) {
+  const rawDiff = Math.round((toDisplayWeight(myKg) - toDisplayWeight(friendKg)) * 10) / 10;
+  const diffDisp = rawDiff === 0 ? 0 : rawDiff;
+  const sign = diffDisp > 0 ? '+' : '';
+  return { text: `${sign}${diffDisp.toFixed(1)} ${unitLabel()}`, diff: diffDisp };
+}
+
+// --- Section 3 Leaderboard Ranking & Comparison Helpers ---
+function formatRelativeTrained(lastWorkoutAt, nowMs = Date.now()) {
+  const ts = Number(lastWorkoutAt) || 0;
+  if (ts <= 0) return 'No workouts yet';
+  const diffMs = Math.max(0, nowMs - ts);
+  const diffHours = Math.floor(diffMs / 3600000);
+  const diffDays = Math.floor(diffMs / 86400000);
+  if (diffDays >= 1) return `Last trained: ${diffDays}d ago`;
+  if (diffHours >= 1) return `Last trained: ${diffHours}h ago`;
+  return 'Last trained: Today';
+}
+
+function formatLastSynced(ts, nowMs = Date.now()) {
+  const v = Number(ts) || 0;
+  if (v <= 0) return 'Not synced yet';
+  const diffSec = Math.floor(Math.max(0, nowMs - v) / 1000);
+  if (diffSec < 45) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec >= 86400) return `${Math.floor(diffSec / 86400)}d ago`;
+  return new Date(v).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function getSquadPRExercises(members) {
+  const counts = {};
+  (members || []).forEach((m) => {
+    const prs = m?.topPRs && typeof m.topPRs === 'object' ? m.topPRs : {};
+    Object.entries(prs).forEach(([key, pr]) => {
+      if (!pr || !(Number(pr.e1rm) > 0)) return;
+      if (!counts[key]) counts[key] = { key, name: pr.name || toTitleCase(key), count: 0 };
+      counts[key].count += 1;
+    });
+  });
+  return Object.values(counts).sort((a, b) => {
+    const aShared = a.count >= 2 ? 1 : 0;
+    const bShared = b.count >= 2 ? 1 : 0;
+    if (bShared !== aShared) return bShared - aShared;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function rankSquadMembers(members, metric, prKey = '', currentWeekKey = getISOWeekKey(today())) {
+  const list = Array.isArray(members) ? members : [];
+  if (metric === 'prs') {
+    const withPR = [];
+    const withoutPR = [];
+    list.forEach((m) => {
+      const pr = prKey ? m?.topPRs?.[prKey] : null;
+      const eff = getEffectiveWeeklyStats(m, currentWeekKey);
+      if (pr && Number(pr.e1rm) > 0) {
+        withPR.push({ member: m, eff, pr, value: Number(pr.e1rm) || 0 });
+      } else {
+        withoutPR.push({ member: m, eff, pr: null, rank: null, value: 0 });
+      }
+    });
+    withPR.sort((a, b) => {
+      if (b.pr.e1rm !== a.pr.e1rm) return b.pr.e1rm - a.pr.e1rm;
+      if (b.pr.weight !== a.pr.weight) return b.pr.weight - a.pr.weight;
+      if (a.pr.date !== b.pr.date) return String(a.pr.date).localeCompare(String(b.pr.date));
+      return String(a.member.displayName).localeCompare(String(b.member.displayName));
+    });
+    withoutPR.sort((a, b) => String(a.member.displayName).localeCompare(String(b.member.displayName)));
+    return {
+      ranked: withPR.map((item, idx) => ({ ...item, rank: idx + 1 })),
+      unranked: withoutPR
+    };
+  }
+
+  const enriched = list.map((m) => {
+    const eff = getEffectiveWeeklyStats(m, currentWeekKey);
+    const value = metric === 'streak' ? (Number(m?.currentStreak) || 0) : eff.weeklyVolume;
+    return { member: m, eff, pr: null, value };
+  });
+  enriched.sort((a, b) => {
+    if (metric === 'streak') {
+      if (b.member.currentStreak !== a.member.currentStreak) return b.member.currentStreak - a.member.currentStreak;
+      if (b.eff.weeklyWorkouts !== a.eff.weeklyWorkouts) return b.eff.weeklyWorkouts - a.eff.weeklyWorkouts;
+      if (b.member.totalWorkouts !== a.member.totalWorkouts) return b.member.totalWorkouts - a.member.totalWorkouts;
+    } else {
+      if (b.eff.weeklyVolume !== a.eff.weeklyVolume) return b.eff.weeklyVolume - a.eff.weeklyVolume;
+      if (b.eff.weeklySets !== a.eff.weeklySets) return b.eff.weeklySets - a.eff.weeklySets;
+      if (b.eff.weeklyWorkouts !== a.eff.weeklyWorkouts) return b.eff.weeklyWorkouts - a.eff.weeklyWorkouts;
+    }
+    return String(a.member.displayName).localeCompare(String(b.member.displayName));
+  });
+  return {
+    ranked: enriched.map((item, idx) => ({ ...item, rank: idx + 1 })),
+    unranked: []
+  };
+}
+
+function computeHeadToHead(myMember, friendMember, currentWeekKey = getISOWeekKey(today())) {
+  const myEff = getEffectiveWeeklyStats(myMember, currentWeekKey);
+  const frEff = getEffectiveWeeklyStats(friendMember, currentWeekKey);
+  const cmp = (a, b) => (a > b ? 'me' : b > a ? 'friend' : 'tie');
+  const metrics = [
+    { key: 'weeklyVolume', label: 'Weekly Volume', kind: 'weight0', me: myEff.weeklyVolume, friend: frEff.weeklyVolume, leader: cmp(myEff.weeklyVolume, frEff.weeklyVolume) },
+    { key: 'weeklySets', label: 'Weekly Sets', kind: 'int', me: myEff.weeklySets, friend: frEff.weeklySets, leader: cmp(myEff.weeklySets, frEff.weeklySets) },
+    { key: 'weeklyWorkouts', label: 'Weekly Workouts', kind: 'int', me: myEff.weeklyWorkouts, friend: frEff.weeklyWorkouts, leader: cmp(myEff.weeklyWorkouts, frEff.weeklyWorkouts) },
+    { key: 'currentStreak', label: 'Current Streak', kind: 'weeks', me: Number(myMember?.currentStreak) || 0, friend: Number(friendMember?.currentStreak) || 0, leader: cmp(Number(myMember?.currentStreak) || 0, Number(friendMember?.currentStreak) || 0) },
+    { key: 'totalWorkouts', label: 'Total Workouts', kind: 'int', me: Number(myMember?.totalWorkouts) || 0, friend: Number(friendMember?.totalWorkouts) || 0, leader: cmp(Number(myMember?.totalWorkouts) || 0, Number(friendMember?.totalWorkouts) || 0) }
+  ];
+
+  const myPRs = myMember?.topPRs || {};
+  const frPRs = friendMember?.topPRs || {};
+  const sharedPRs = [];
+  Object.keys(myPRs).forEach((key) => {
+    const a = myPRs[key];
+    const b = frPRs[key];
+    if (!a || !b || !(a.e1rm > 0) || !(b.e1rm > 0)) return;
+    sharedPRs.push({
+      key,
+      name: a.name || b.name || toTitleCase(key),
+      me: a,
+      friend: b,
+      deltaKg: Math.round((a.e1rm - b.e1rm) * 10) / 10
+    });
+  });
+  sharedPRs.sort((a, b) => {
+    const topDiff = Math.max(b.me.e1rm, b.friend.e1rm) - Math.max(a.me.e1rm, a.friend.e1rm);
+    if (topDiff !== 0) return topDiff;
+    return a.name.localeCompare(b.name);
+  });
+
+  return { metrics, sharedPRs };
+}
+
+function getEffectiveSquadMembers() {
+  const uid = squadAuth.user?.uid;
+  const list = [...(squadAuth.members || [])];
+  if (uid) {
+    const idx = list.findIndex((m) => m.uid === uid);
+    if (idx < 0 || squadAuth.pendingSync) {
+      const localStats = computeSquadMemberStats({ displayName: squadAuth.user.displayName, avatarColor: getSquadAvatarColor() });
+      const selfEntry = { uid, ...localStats, updatedAt: squadAuth.lastSyncedAt || 0 };
+      if (idx < 0) list.push(selfEntry);
+      else list[idx] = selfEntry;
+    }
+  }
+  return list;
+}
+
+function isSquadLive() {
+  const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+  return online && squadAuth.membersLoaded && !squadAuth.membersError && !squadAuth.membersFromCache;
+}
+
+function refreshSquadPanelOnly() {
+  const root = $('#squad-root');
+  if (root && ui.tab === 'progress' && ui.progressSub === 'squad') {
+    root.innerHTML = viewSquadContent();
+  }
+}
+
+function stopSquadMembersListener(clearMembers = true) {
+  if (squadAuth.membersUnsub) {
+    try { squadAuth.membersUnsub(); } catch { /* ignore */ }
+    squadAuth.membersUnsub = null;
+  }
+  squadAuth.membersForCode = null;
+  if (clearMembers) {
+    squadAuth.membersCacheCode = null;
+    squadAuth.members = [];
+    squadAuth.membersLoaded = false;
+    squadAuth.membersFromCache = false;
+    squadAuth.membersError = '';
+  }
+}
+
+function ensureSquadMembersListener(code) {
+  const fb = getSquadFirebase();
+  if (!fb || !fb.ready || !fb.subscribeGroupMembers || !squadAuth.user || !code) return;
+  if (!isSquadScreenActive()) return;
+  if (squadAuth.membersUnsub && squadAuth.membersForCode === code) return;
+  const switchingGroup = squadAuth.membersCacheCode !== code;
+  stopSquadMembersListener(switchingGroup);
+  squadAuth.membersForCode = code;
+  squadAuth.membersCacheCode = code;
+  try {
+    squadAuth.membersUnsub = fb.subscribeGroupMembers(
+      code,
+      (members, fromCache) => {
+        if (squadAuth.groupCode !== code) return;
+        squadAuth.members = members;
+        squadAuth.membersLoaded = true;
+        squadAuth.membersFromCache = Boolean(fromCache);
+        squadAuth.membersError = '';
+        const me = members.find((m) => m.uid === squadAuth.user?.uid);
+        if (me?.updatedAt > squadAuth.lastSyncedAt) {
+          squadAuth.lastSyncedAt = me.updatedAt;
+          saveSquadCache();
+        }
+        if (ui.modal === 'detail' && (ui.detail?.type === 'squad-friend' || ui.detail?.type === 'squad-settings')) {
+          const activeInSettings = document.activeElement?.closest?.('#squad-profile-form');
+          if (!activeInSettings) render();
+        } else if (ui.tab === 'progress' && ui.progressSub === 'squad') {
+          const activeInInput = document.activeElement?.closest?.('#squad-create-form, #squad-join-form, #squad-profile-input, #squad-pr-ex-select');
+          if (!activeInInput) refreshSquadPanelOnly();
+        }
+      },
+      (err) => {
+        if (squadAuth.groupCode !== code) return;
+        squadAuth.membersError = fb.mapFirestoreError ? fb.mapFirestoreError(err) : 'Live updates paused.';
+        squadAuth.membersFromCache = true;
+        if (ui.tab === 'progress' && ui.progressSub === 'squad') refreshSquadPanelOnly();
+      }
+    );
+  } catch (err) {
+    squadAuth.membersError = fb.mapFirestoreError ? fb.mapFirestoreError(err) : 'Live updates unavailable.';
+    squadAuth.membersFromCache = true;
+  }
+}
+
+function resetSquadGroupState() {
+  stopSquadMembersListener(true);
+  if (squadAuth.reconnectTimer) {
+    clearTimeout(squadAuth.reconnectTimer);
+    squadAuth.reconnectTimer = null;
+  }
+  squadAuth.pointerForUid = null;
+  squadAuth.pointerLoaded = false;
+  squadAuth.pointerLoading = false;
+  squadAuth.pointerError = '';
+  squadAuth.avatarColor = null;
+  squadAuth.profileDraftName = null;
+  squadAuth.profileDraftColor = null;
+  squadAuth.confirmLeave = false;
+  squadAuth.groupCode = null;
+  squadAuth.group = null;
+  squadAuth.createError = '';
+  squadAuth.joinError = '';
+  squadAuth.squadError = '';
+  squadAuth.squadNotice = '';
+  squadAuth.settingsError = '';
+  squadAuth.settingsNotice = '';
+  squadAuth.lastSyncedAt = 0;
+  squadAuth.pendingSync = false;
+  squadAuth.editingHistoryDate = null;
+  squadAuth.editingHistorySnapshot = '';
+  squadAuth.selectedPREx = '';
+}
+
+function hydrateSquadFromCache(user) {
+  const cached = loadSquadCache(user?.uid);
+  if (!cached) return false;
+  if (cached.avatarColor) {
+    squadAuth.avatarColor = cached.avatarColor;
+    squadAuth.profileDraftColor = cached.avatarColor;
+  }
+  if (cached.displayName) {
+    squadAuth.user = { ...squadAuth.user, displayName: cached.displayName };
+    squadAuth.profileDraftName = cached.displayName;
+  }
+  if (cached.groupCode) {
+    squadAuth.groupCode = cached.groupCode;
+    squadAuth.group = {
+      name: cached.groupName || cached.groupCode,
+      code: cached.groupCode,
+      createdBy: cached.groupCreatedBy || '',
+      createdAt: cached.groupCreatedAt || 0
+    };
+  }
+  squadAuth.pendingSync = Boolean(cached.pendingSync);
+  squadAuth.lastSyncedAt = Number(cached.lastSyncedAt) || 0;
+  squadAuth.pointerLoaded = true;
+  return true;
+}
+
+async function loadSquadPointer(user, force = false) {
+  const fb = getSquadFirebase();
+  if (!fb || !fb.ready || !user || squadAuth.pointerLoading) return;
+  if (!force && squadAuth.pointerForUid === user.uid && squadAuth.pointerLoaded) return;
+
+  const hadCache = hydrateSquadFromCache(user);
+  if (hadCache) syncSquadListenerLifecycle();
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    squadAuth.pointerForUid = user.uid;
+    squadAuth.pointerLoaded = true;
+    squadAuth.pointerError = hadCache ? '' : 'Offline — connect to load or join a squad.';
+    if (ui.tab === 'progress' && ui.progressSub === 'squad') refreshSquadPanelOnly();
+    return;
+  }
+
+  squadAuth.pointerLoading = true;
+  squadAuth.pointerError = '';
+  squadAuth.pointerForUid = user.uid;
+  if (!hadCache && ui.tab === 'progress' && ui.progressSub === 'squad') {
+    const activeInForm = document.activeElement?.closest?.('#squad-create-form, #squad-join-form, #squad-profile-input');
+    if (!activeInForm) refreshSquadPanelOnly();
+  }
+
+  try {
+    const pointer = await fb.getUserPointer(user.uid);
+    if (squadAuth.user?.uid !== user.uid) return;
+    const defaultAccent = (getActiveAccentHex() || '#F97316').toUpperCase();
+    squadAuth.avatarColor = pointer?.avatarColor || squadAuth.avatarColor || defaultAccent;
+    squadAuth.profileDraftColor = squadAuth.avatarColor;
+    if (pointer?.displayName) {
+      squadAuth.user = { ...squadAuth.user, displayName: pointer.displayName };
+      squadAuth.profileDraftName = pointer.displayName;
+    } else if (!squadAuth.profileDraftName) {
+      squadAuth.profileDraftName = user.displayName || '';
+    }
+    if (pointer?.groupCode) {
+      const group = await fb.getGroup(pointer.groupCode);
+      if (squadAuth.user?.uid !== user.uid) return;
+      if (group) {
+        squadAuth.groupCode = group.code;
+        squadAuth.group = group;
+        squadAuth.squadNotice = '';
+        saveSquadCache();
+        syncSquadListenerLifecycle();
+        // On sign-in/restore, sync fresh stats once if the user has local workouts (or pending offline sync)
+        if (hasLocalWorkouts() || squadAuth.pendingSync) {
+          triggerSquadAutoSync('sign-in');
+        }
+      } else {
+        stopSquadMembersListener(true);
+        squadAuth.groupCode = null;
+        squadAuth.group = null;
+        squadAuth.pendingSync = false;
+        squadAuth.squadNotice = 'Your previous squad is no longer available. Create or join a squad below.';
+        saveSquadCache();
+      }
+    } else {
+      stopSquadMembersListener(true);
+      squadAuth.groupCode = null;
+      squadAuth.group = null;
+      squadAuth.pendingSync = false;
+      saveSquadCache();
+    }
+    squadAuth.pointerLoaded = true;
+  } catch (err) {
+    if (squadAuth.user?.uid !== user.uid) return;
+    // Keep cached squad intact if offline; show quiet indicator instead of breaking local use
+    if (!hadCache) {
+      squadAuth.pointerError = fb.mapFirestoreError ? fb.mapFirestoreError(err) : 'Could not load squad status.';
+    }
+    squadAuth.pointerLoaded = true;
+  } finally {
+    if (squadAuth.pointerForUid === user.uid) {
+      squadAuth.pointerLoading = false;
+    }
+    if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') render();
+    else if (ui.tab === 'progress' && ui.progressSub === 'squad') {
+      const activeInForm = document.activeElement?.closest?.('#squad-create-form, #squad-join-form, #squad-profile-input');
+      if (!activeInForm) refreshSquadPanelOnly();
+    }
+  }
+}
+
+function initSquadAuth() {
+  const fb = getSquadFirebase();
+  if (!fb) {
+    squadAuth.authReady = true;
+    return;
+  }
+  if (squadAuth.unsubscribe) {
+    squadAuth.unsubscribe();
+    squadAuth.unsubscribe = null;
+  }
+  squadAuth.unsubscribe = fb.onAuthChange((user) => {
+    const wasReady = squadAuth.authReady;
+    const prevUid = squadAuth.user?.uid || null;
+    const nextUid = user?.uid || null;
+    squadAuth.user = user;
+    squadAuth.authReady = true;
+
+    if (!user) {
+      if (prevUid) clearSquadCache();
+      resetSquadGroupState();
+    } else if (prevUid !== nextUid) {
+      resetSquadGroupState();
+      loadSquadPointer(user);
+    }
+
+    if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') {
+      if (!user) closeModalSmooth();
+      else render();
+    } else if (ui.tab === 'progress' && ui.progressSub === 'squad' && (!wasReady || prevUid !== nextUid)) {
+      const activeInForm = document.activeElement?.closest?.('#squad-auth-form');
+      if (!activeInForm || prevUid !== nextUid) {
+        refreshSquadPanelOnly();
+      }
+    }
+  });
+  const syncOnlineBadges = () => {
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    document.querySelectorAll('#squad-root .squad-status-pill, .detail-modal .squad-status-pill').forEach((el) => {
+      el.classList.toggle('is-offline', !isOnline);
+      const isSignedInPill = el.textContent.includes('Signed in');
+      const label = isSignedInPill
+        ? (isOnline ? 'Signed in · Online' : 'Signed in · Offline')
+        : (isOnline ? 'Online' : 'Offline');
+      el.innerHTML = `<span class="squad-status-dot" aria-hidden="true"></span>${label}`;
+    });
+    const live = isOnline && isSquadLive();
+    document.querySelectorAll('#squad-root .squad-live-pill').forEach((el) => {
+      el.classList.toggle('is-offline', !live);
+      el.innerHTML = `<span class="squad-live-dot" aria-hidden="true"></span>${live ? 'Live' : 'Offline'}`;
+    });
+    refreshSquadOfflineNoteDOM();
+    if (isOnline && squadAuth.pendingSync && squadAuth.user && squadAuth.groupCode) {
+      clearTimeout(squadAuth.reconnectTimer);
+      squadAuth.reconnectTimer = setTimeout(() => {
+        squadAuth.reconnectTimer = null;
+        triggerSquadAutoSync('reconnect');
+      }, 800);
+    }
+    if (isOnline && squadAuth.user && squadAuth.pointerError && !squadAuth.pointerLoading) {
+      loadSquadPointer(squadAuth.user, true);
+    }
+    if (isOnline) syncSquadListenerLifecycle();
+  };
+  window.addEventListener('online', syncOnlineBadges);
+  window.addEventListener('offline', syncOnlineBadges);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      flushHistoryEditSyncIfChanged();
+      stopSquadMembersListener(false);
+    } else {
+      syncSquadListenerLifecycle();
+      if (navigator.onLine !== false && squadAuth.pendingSync && squadAuth.user && squadAuth.groupCode) {
+        triggerSquadAutoSync('resume');
+      }
+    }
+  });
+  window.addEventListener('beforeunload', () => {
+    stopSquadMembersListener(false);
+  });
+}
+
+function viewSquadAuthCard() {
+  const isSignup = squadAuth.mode === 'signup';
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  const fb = getSquadFirebase();
+  const sdkUnavailable = !fb || !fb.ready;
+  return `
+    <div class="card squad-card">
+      <div class="squad-card-head">
+        <div class="row" style="align-items:center">
+          <div class="squad-card-title">Friends Leaderboard</div>
+          <span class="squad-status-pill ${isOnline ? '' : 'is-offline'}"><span class="squad-status-dot" aria-hidden="true"></span>${isOnline ? 'Online' : 'Offline'}</span>
+        </div>
+        <p class="muted">Compare weekly volume, streaks, and PRs live with your gym squad</p>
+      </div>
+
+      <div class="squad-seg" role="tablist" aria-label="Authentication mode">
+        <button type="button" role="tab" aria-selected="${!isSignup}" class="squad-seg-btn ${!isSignup ? 'active' : ''}" data-action="squad-auth-mode" data-mode="signin" ${squadAuth.busy ? 'disabled' : ''}>Sign In</button>
+        <button type="button" role="tab" aria-selected="${isSignup}" class="squad-seg-btn ${isSignup ? 'active' : ''}" data-action="squad-auth-mode" data-mode="signup" ${squadAuth.busy ? 'disabled' : ''}>Create Account</button>
+      </div>
+
+      <form id="squad-auth-form" class="squad-form" novalidate>
+        ${isSignup ? `
+          <div class="squad-field">
+            <label for="squad-display-name">Display Name (optional)</label>
+            <input id="squad-display-name" type="text" maxlength="30" autocomplete="name" placeholder="Defaults to email prefix" value="${esc(squadAuth.displayName)}" ${squadAuth.busy ? 'disabled' : ''}>
+            <span class="squad-field-hint">Max 30 characters. Leave blank to use your email prefix.</span>
+          </div>
+        ` : ''}
+
+        <div class="squad-field">
+          <label for="squad-email">Email</label>
+          <input id="squad-email" type="email" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="email" placeholder="you@example.com" value="${esc(squadAuth.email)}" ${squadAuth.busy ? 'disabled' : ''}>
+        </div>
+
+        <div class="squad-field">
+          <label for="squad-password">Password</label>
+          <div class="squad-pw-wrap">
+            <input id="squad-password" type="${squadAuth.showPassword ? 'text' : 'password'}" autocomplete="${isSignup ? 'new-password' : 'current-password'}" placeholder="${isSignup ? 'At least 6 characters' : 'Enter password'}" value="${esc(squadAuth.password)}" ${squadAuth.busy ? 'disabled' : ''}>
+            <button type="button" class="squad-pw-toggle" data-action="squad-toggle-pw" aria-label="${squadAuth.showPassword ? 'Hide password' : 'Show password'}">${squadAuth.showPassword ? 'Hide' : 'Show'}</button>
+          </div>
+        </div>
+
+        ${sdkUnavailable ? `<div class="squad-alert is-error" role="alert">Cloud sign-in is unavailable right now. Local workout logging still works normally.</div>` : ''}
+        <div id="squad-auth-feedback">${squadAuth.error ? `<div class="squad-alert is-error" role="alert">${esc(squadAuth.error)}</div>` : squadAuth.notice ? `<div class="squad-alert is-notice" role="status">${esc(squadAuth.notice)}</div>` : ''}</div>
+
+        <button type="submit" class="primary squad-submit-btn" ${squadAuth.busy || sdkUnavailable ? 'disabled' : ''}>
+          ${squadAuth.busy ? `<span class="squad-btn-inner"><span class="squad-spinner" aria-hidden="true"></span>${isSignup ? 'Creating Account...' : 'Signing In...'}</span>` : (isSignup ? 'Create Account' : 'Sign In')}
+        </button>
+
+        ${!isSignup ? `
+          <div class="squad-auth-foot">
+            <button type="button" class="squad-link-btn" data-action="squad-forgot-pw" ${squadAuth.busy || sdkUnavailable ? 'disabled' : ''}>Forgot Password?</button>
+          </div>
+        ` : ''}
+      </form>
+
+      <div class="squad-local-note">Offline-first: local workout logging, PRs, and backups always work signed out.</div>
+    </div>
+  `;
+}
+
+function renderSquadSwatchRow(selectedHex, disabled = false) {
+  const sel = String(selectedHex || '').toUpperCase();
+  return `
+    <div class="squad-swatch-row" role="group" aria-label="Avatar color">
+      ${getSquadColorSwatches().map((hex) => `
+        <button type="button" class="squad-swatch ${sel === hex ? 'is-selected' : ''}" data-action="squad-pick-color" data-hex="${hex}" style="--swatch:${hex}" aria-label="Avatar color ${hex}" aria-pressed="${sel === hex}" ${disabled ? 'disabled' : ''}></button>
+      `).join('')}
+    </div>
+  `;
+}
+
+function formatSquadMetricValue(item, metric) {
+  if (metric === 'streak') return `${item.member.currentStreak}w`;
+  if (metric === 'prs') {
+    return item.pr ? formatSquadWeightKg(item.pr.e1rm, 1) : '—';
+  }
+  return formatSquadWeightKg(item.eff.weeklyVolume, 0);
+}
+
+function viewSquadPodium(ranked, metric) {
+  if (!ranked.length) return '';
+  const top = ranked.slice(0, 3);
+  const medalMeta = {
+    1: { cls: 'is-gold', label: '#1' },
+    2: { cls: 'is-silver', label: '#2' },
+    3: { cls: 'is-bronze', label: '#3' }
+  };
+  const ordered = top.length === 3 ? [top[1], top[0], top[2]] : top;
+  const colsCls = top.length === 1 ? 'is-one' : top.length === 2 ? 'is-two' : 'is-three';
+
+  return `
+    <div class="squad-podium ${colsCls}">
+      ${ordered.map((item) => {
+        const m = item.member;
+        const meta = medalMeta[item.rank];
+        const isMe = m.uid === squadAuth.user?.uid;
+        const initials = getSquadInitials(m.displayName, m.uid);
+        const fg = getContrastColor(m.avatarColor);
+        const tagOpen = isMe
+          ? `<div class="squad-podium-card ${meta.cls} is-me">`
+          : `<button type="button" class="squad-podium-card ${meta.cls}" data-action="open-detail" data-detail="squad-friend" data-uid="${esc(m.uid)}" aria-label="Compare with ${esc(m.displayName)}">`;
+        const tagClose = isMe ? '</div>' : '</button>';
+        return `
+          ${tagOpen}
+            <span class="squad-medal-badge num">${meta.label}</span>
+            <div class="squad-podium-avatar" style="background:${esc(m.avatarColor)};color:${esc(fg)}" aria-hidden="true">${esc(initials)}</div>
+            <div class="squad-podium-name">${esc(m.displayName)}</div>
+            <div class="squad-podium-val num">${esc(formatSquadMetricValue(item, metric))}</div>
+          ${tagClose}
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
+function viewSquadLeaderboard() {
+  const user = squadAuth.user;
+  const group = squadAuth.group;
+  const live = isSquadLive();
+  const metric = squadAuth.rankMetric || 'volume';
+  const curWk = getISOWeekKey(today());
+  const members = getEffectiveSquadMembers();
+  const prExercises = getSquadPRExercises(members);
+
+  let selectedPRKey = squadAuth.selectedPREx;
+  if (metric === 'prs' && prExercises.length && !prExercises.some((x) => x.key === selectedPRKey)) {
+    selectedPRKey = prExercises[0].key;
+    squadAuth.selectedPREx = selectedPRKey;
+  }
+
+  const { ranked, unranked } = rankSquadMembers(members, metric, selectedPRKey, curWk);
+  const allRows = [...ranked, ...unranked];
+
+  const sharedEx = prExercises.filter((x) => x.count >= 2);
+  const singleEx = prExercises.filter((x) => x.count < 2);
+
+  return `
+    <div class="card squad-lb-header">
+      <div class="row" style="align-items:center;gap:10px">
+        <div class="squad-lb-title-wrap">
+          <div class="squad-lb-title">${esc(group.name)}</div>
+          <div class="squad-lb-meta-row">
+            <span class="squad-live-pill ${live ? '' : 'is-offline'}"><span class="squad-live-dot" aria-hidden="true"></span>${live ? 'Live' : 'Offline'}</span>
+            <span class="muted num" style="font-size:11.5px">${members.length} ${members.length === 1 ? 'member' : 'members'} · ${esc(curWk)}</span>
+          </div>
+        </div>
+        <button type="button" class="squad-code-chip num fixed" data-action="squad-copy-code" title="Copy invite code" aria-label="Copy invite code ${esc(group.code)}">${esc(group.code)}</button>
+        <button type="button" class="icon-btn ghost squad-gear-btn fixed" data-action="open-detail" data-detail="squad-settings" aria-label="Squad settings" title="Squad settings">${SQUAD_SETTINGS_GEAR_SVG}</button>
+      </div>
+      <div id="squad-offline-sync-note" class="squad-offline-note" ${(typeof navigator !== 'undefined' && navigator.onLine === false) || squadAuth.pendingSync ? '' : 'hidden'}>${(typeof navigator !== 'undefined' && navigator.onLine === false) ? 'Offline — will sync when connected' : 'Pending sync — will sync when connected'}</div>
+      ${squadAuth.membersError ? `<div class="squad-alert is-error" role="alert" style="margin-top:8px">${esc(squadAuth.membersError)}</div>` : ''}
+      ${squadAuth.squadError ? `<div class="squad-alert is-error" role="alert" style="margin-top:8px">${esc(squadAuth.squadError)}</div>` : ''}
+      ${squadAuth.squadNotice ? `<div class="squad-alert is-notice" role="status" style="margin-top:8px">${esc(squadAuth.squadNotice)}</div>` : ''}
+    </div>
+
+    <div class="squad-seg is-3" role="tablist" aria-label="Leaderboard ranking metric" style="margin-bottom:12px">
+      <button type="button" role="tab" aria-selected="${metric === 'volume'}" class="squad-seg-btn ${metric === 'volume' ? 'active' : ''}" data-action="squad-rank-metric" data-metric="volume">Weekly Volume</button>
+      <button type="button" role="tab" aria-selected="${metric === 'streak'}" class="squad-seg-btn ${metric === 'streak' ? 'active' : ''}" data-action="squad-rank-metric" data-metric="streak">Streak</button>
+      <button type="button" role="tab" aria-selected="${metric === 'prs'}" class="squad-seg-btn ${metric === 'prs' ? 'active' : ''}" data-action="squad-rank-metric" data-metric="prs">PRs</button>
+    </div>
+
+    ${metric === 'prs' ? `
+      <div class="card squad-pr-picker-card">
+        ${prExercises.length ? `
+          <label class="squad-field-lbl" for="squad-pr-ex-select">Exercise (Est. 1RM · ${unitLabel()})</label>
+          <select id="squad-pr-ex-select" style="width:100%;margin-top:6px">
+            ${sharedEx.length ? `<optgroup label="Shared (2+ members)">${sharedEx.map((x) => `<option value="${esc(x.key)}" ${x.key === selectedPRKey ? 'selected' : ''}>${esc(x.name)} (${x.count})</option>`).join('')}</optgroup>` : ''}
+            ${singleEx.length ? `<optgroup label="${sharedEx.length ? 'Other Exercises' : 'Exercises'}">${singleEx.map((x) => `<option value="${esc(x.key)}" ${x.key === selectedPRKey ? 'selected' : ''}>${esc(x.name)} (${x.count})</option>`).join('')}</optgroup>` : ''}
+          </select>
+        ` : `<p class="muted">No PRs logged in this squad yet. Sync a workout with weighted sets to start ranking.</p>`}
+      </div>
+    ` : ''}
+
+    ${metric === 'prs' && !ranked.length ? '' : viewSquadPodium(ranked, metric)}
+
+    <div class="card squad-list-card">
+      <div class="squad-list-head">
+        <span>Rankings</span>
+        <span class="muted num">${metric === 'volume' ? `kg stored · ${unitLabel()} shown` : metric === 'streak' ? 'Current weeks' : `Epley 1RM (${unitLabel()})`}</span>
+      </div>
+      <div class="squad-rank-list">
+        ${allRows.map((item) => {
+          const m = item.member;
+          const isMe = m.uid === user.uid;
+          const fg = getContrastColor(m.avatarColor);
+          const initials = getSquadInitials(m.displayName, m.uid);
+          const valLabel = formatSquadMetricValue(item, metric);
+          const subText = metric === 'prs' && !item.pr
+            ? 'No PR logged for this exercise'
+            : metric === 'prs' && item.pr
+              ? `${toDisplayWeight(item.pr.weight)}×${item.pr.reps} · ${item.pr.date}`
+              : formatRelativeTrained(m.lastWorkoutAt);
+          const rowInner = `
+            <span class="squad-rank-num num ${item.rank === 1 ? 'is-r1' : item.rank === 2 ? 'is-r2' : item.rank === 3 ? 'is-r3' : ''}">${item.rank ? `#${item.rank}` : '—'}</span>
+            <span class="squad-avatar is-sm" style="background:${esc(m.avatarColor)};color:${esc(fg)}" aria-hidden="true">${esc(initials)}</span>
+            <span class="squad-row-meta">
+              <span class="squad-row-name-line">
+                <span class="squad-row-name">${esc(m.displayName)}</span>
+                ${isMe ? '<span class="squad-you-pill">You</span>' : ''}
+              </span>
+              <span class="squad-row-sub">${esc(subText)}</span>
+            </span>
+            <span class="squad-row-val num">${esc(valLabel)}</span>
+            ${isMe ? '' : '<span class="drill-hint" aria-hidden="true">›</span>'}
+          `;
+          if (isMe) {
+            return `<div class="squad-rank-row is-me">${rowInner}</div>`;
+          }
+          return `<button type="button" class="squad-rank-row is-clickable" data-action="open-detail" data-detail="squad-friend" data-uid="${esc(m.uid)}" aria-label="Compare You vs ${esc(m.displayName)}">${rowInner}</button>`;
+        }).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function viewSquadOnboarding() {
+  const user = squadAuth.user;
+  const draftName = getSquadDraftName();
+  const draftColor = getSquadDraftColor();
+  const draftFg = getContrastColor(draftColor);
+  const initials = getSquadInitials(draftName || user.displayName, user.email);
+  const busy = squadAuth.squadBusy;
+
+  return `
+    <div class="card squad-card">
+      <div class="squad-profile-row">
+        <div class="squad-avatar" id="squad-onboard-avatar" style="background:${esc(draftColor)};color:${esc(draftFg)}" aria-hidden="true">${esc(initials)}</div>
+        <div class="squad-field" style="flex:1;min-width:0">
+          <label for="squad-profile-input">Display Name</label>
+          <input id="squad-profile-input" type="text" maxlength="30" autocomplete="name" placeholder="Your display name" value="${esc(draftName)}" ${busy ? 'disabled' : ''}>
+        </div>
+        <button type="button" class="icon-btn ghost squad-gear-btn fixed" data-action="open-detail" data-detail="squad-settings" aria-label="Squad settings" title="Squad settings">${SQUAD_SETTINGS_GEAR_SVG}</button>
+      </div>
+      ${renderSquadSwatchRow(draftColor, busy)}
+      ${squadAuth.pointerError ? `<div class="squad-alert is-error" role="alert">${esc(squadAuth.pointerError)} <button type="button" class="squad-inline-retry" data-action="squad-retry-pointer">Retry</button></div>` : ''}
+      ${squadAuth.squadNotice ? `<div class="squad-alert is-notice" role="status">${esc(squadAuth.squadNotice)}</div>` : ''}
+    </div>
+
+    <div class="card squad-card">
+      <div class="squad-card-head">
+        <div class="squad-card-title">Create a Squad</div>
+        <p class="muted">Start a private gym squad with a 6-character invite code.</p>
+      </div>
+      <form id="squad-create-form" class="squad-form" novalidate>
+        <div class="squad-field">
+          <label for="squad-create-name">Squad Name</label>
+          <input id="squad-create-name" type="text" maxlength="40" placeholder="e.g. Iron Squad" value="${esc(squadAuth.createName)}" ${busy ? 'disabled' : ''}>
+        </div>
+        <div id="squad-create-feedback">${squadAuth.createError ? `<div class="squad-alert is-error" role="alert">${esc(squadAuth.createError)}</div>` : ''}</div>
+        <button type="submit" class="primary squad-submit-btn" ${busy ? 'disabled' : ''}>
+          ${busy && squadAuth.squadBusyAction === 'create' ? '<span class="squad-btn-inner"><span class="squad-spinner" aria-hidden="true"></span>Creating Squad...</span>' : 'Create Squad'}
+        </button>
+      </form>
+    </div>
+
+    <div class="card squad-card">
+      <div class="squad-card-head">
+        <div class="squad-card-title">Join a Squad</div>
+        <p class="muted">Enter a friend's 6-character invite code (auto-uppercased).</p>
+      </div>
+      <form id="squad-join-form" class="squad-form" novalidate>
+        <div class="squad-field">
+          <label for="squad-join-code">Invite Code</label>
+          <input id="squad-join-code" class="squad-code-input num" type="text" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="BARK42" value="${esc(squadAuth.joinCode)}" ${busy ? 'disabled' : ''}>
+        </div>
+        <div id="squad-join-feedback">${squadAuth.joinError ? `<div class="squad-alert is-error" role="alert">${esc(squadAuth.joinError)}</div>` : ''}</div>
+        <button type="submit" class="tonal squad-submit-btn" ${busy ? 'disabled' : ''}>
+          ${busy && squadAuth.squadBusyAction === 'join' ? '<span class="squad-btn-inner"><span class="squad-spinner" aria-hidden="true"></span>Joining Squad...</span>' : 'Join Squad'}
+        </button>
+      </form>
+    </div>
+  `;
+}
+
+function viewSquadSignedIn() {
+  if (squadAuth.pointerLoading && !squadAuth.pointerLoaded) {
+    return `
+      <div class="card squad-empty-card">
+        <b>Restoring squad...</b>
+        <p class="muted">Checking your saved squad pointer on Firestore.</p>
+      </div>
+    `;
+  }
+  if (squadAuth.group) return viewSquadLeaderboard();
+  return viewSquadOnboarding();
+}
+
+function viewSquadContent() {
+  if (!squadAuth.authReady) {
+    return `
+      <div class="card squad-empty-card">
+        <b>Checking account status...</b>
+        <p class="muted">Local IronLog tracking remains fully available while connecting.</p>
+      </div>
+    `;
+  }
+  return squadAuth.user ? viewSquadSignedIn() : viewSquadAuthCard();
+}
+
+function viewSquad(subNav) {
+  return `
+    <h2>Squad</h2>
+    ${subNav}
+    <div id="squad-root">${viewSquadContent()}</div>
+  `;
+}
+
+function renderSquadSettingsSheet() {
+  const user = squadAuth.user;
+  const draftName = getSquadDraftName();
+  const draftColor = getSquadDraftColor();
+  const busy = squadAuth.busy || squadAuth.squadBusy;
+  const body = user ? `
+    <div class="detail-section">
+      <div class="detail-section-title">Profile</div>
+      <form id="squad-profile-form" class="squad-form" novalidate>
+        <div class="squad-field">
+          <label for="squad-settings-name">Display Name</label>
+          <input id="squad-settings-name" type="text" maxlength="30" placeholder="Your display name" value="${esc(draftName)}" ${busy ? 'disabled' : ''}>
+        </div>
+        <div class="squad-field">
+          <label>Avatar Color</label>
+          ${renderSquadSwatchRow(draftColor, busy)}
+        </div>
+        <button type="submit" class="primary squad-submit-btn" ${busy ? 'disabled' : ''}>
+          ${squadAuth.squadBusy && squadAuth.squadBusyAction === 'save-profile' ? '<span class="squad-btn-inner"><span class="squad-spinner" aria-hidden="true"></span>Saving & Syncing...</span>' : 'Save & Sync'}
+        </button>
+      </form>
+    </div>
+
+    ${squadAuth.group ? `
+      <div class="detail-section">
+        <div class="detail-section-title">Squad</div>
+        <div class="card squad-settings-kv" style="margin-bottom:10px">
+          <div class="squad-kv-row">
+            <span class="label">Name</span>
+            <span class="val">${esc(squadAuth.group.name)}</span>
+          </div>
+          <div class="squad-kv-row">
+            <span class="label">Invite Code</span>
+            <span class="val num">${esc(squadAuth.group.code)}</span>
+          </div>
+          <div class="squad-kv-row">
+            <span class="label">Last synced</span>
+            <span class="val num">${esc(formatLastSynced(squadAuth.lastSyncedAt))}</span>
+          </div>
+        </div>
+        <div class="squad-sheet-actions">
+          <button type="button" class="tonal" data-action="squad-copy-code" ${busy ? 'disabled' : ''}>Copy Invite Code</button>
+          <button type="button" class="tonal" data-action="squad-sync-now" ${busy ? 'disabled' : ''}>${squadAuth.squadBusy && squadAuth.squadBusyAction === 'sync' ? 'Syncing...' : 'Sync Now'}</button>
+        </div>
+      </div>
+    ` : ''}
+
+    ${squadAuth.settingsError ? `<div class="squad-alert is-error" role="alert" style="margin-bottom:10px">${esc(squadAuth.settingsError)}</div>` : ''}
+    ${squadAuth.settingsNotice ? `<div class="squad-alert is-notice" role="status" style="margin-bottom:10px">${esc(squadAuth.settingsNotice)}</div>` : ''}
+
+    <div class="detail-section">
+      <div class="detail-section-title">Account</div>
+      <div class="squad-email-label">Signed in as <b>${esc(user.email)}</b></div>
+      <button type="button" class="danger squad-submit-btn" data-action="squad-sign-out" ${busy ? 'disabled' : ''}>${squadAuth.busy ? 'Signing Out...' : 'Sign Out'}</button>
+      <p class="muted" style="margin-top:8px;font-size:12px">Signing out keeps all local workout data, PRs, and backups safe on this device.</p>
+    </div>
+
+    ${squadAuth.group ? `
+      <div class="detail-section">
+        ${!squadAuth.confirmLeave ? `
+          <button type="button" class="ghost squad-submit-btn" data-action="squad-leave-prompt" ${busy ? 'disabled' : ''}>Leave Squad</button>
+        ` : `
+          <div class="squad-confirm-box">
+            <div style="font-size:13.5px;font-weight:700;margin-bottom:4px">Leave ${esc(squadAuth.group.name)}?</div>
+            <p class="muted" style="font-size:12px;margin-bottom:10px">You can rejoin later with invite code <span class="num">${esc(squadAuth.group.code)}</span>. Local workouts stay untouched.</p>
+            <div class="squad-sheet-actions">
+              <button type="button" class="ghost" data-action="squad-leave-cancel" ${busy ? 'disabled' : ''}>Cancel</button>
+              <button type="button" class="danger" data-action="squad-leave" ${busy ? 'disabled' : ''}>${squadAuth.squadBusy && squadAuth.squadBusyAction === 'leave' ? 'Leaving...' : 'Confirm Leave'}</button>
+            </div>
+          </div>
+        `}
+      </div>
+    ` : ''}
+  ` : `
+    <div class="detail-section">
+      <p class="muted">You are currently signed out. Local workouts stay stored safely on this device.</p>
+    </div>
+  `;
+  return renderDetailModalShell('Squad Settings', squadAuth.group ? squadAuth.group.name : 'Firebase Email / Password', body);
+}
+
+function renderSquadFriendSheet(d) {
+  const members = getEffectiveSquadMembers();
+  const me = members.find((m) => m.uid === squadAuth.user?.uid) || {
+    uid: squadAuth.user?.uid || '',
+    displayName: squadAuth.user?.displayName || 'You',
+    avatarColor: getSquadAvatarColor(),
+    ...computeSquadMemberStats({ displayName: squadAuth.user?.displayName, avatarColor: getSquadAvatarColor() })
+  };
+  const friend = members.find((m) => m.uid === d.uid);
+  if (!friend) {
+    return renderDetailModalShell('Squad Member', '', '<div class="detail-section"><p class="muted">This member is no longer in the squad.</p></div>');
+  }
+
+  const curWk = getISOWeekKey(today());
+  const { metrics, sharedPRs } = computeHeadToHead(me, friend, curWk);
+  const fmtMetric = (val, kind) => {
+    if (kind === 'weight0') return formatSquadWeightKg(val, 0);
+    if (kind === 'weeks') return `${val}w`;
+    return String(val);
+  };
+
+  const body = `
+    <div class="detail-section">
+      <div class="squad-vs-avatars">
+        <div class="squad-vs-side">
+          <div class="squad-avatar" style="background:${esc(me.avatarColor)};color:${esc(getContrastColor(me.avatarColor))}">${esc(getSquadInitials(me.displayName, 'YOU'))}</div>
+          <div class="squad-vs-name">${esc(me.displayName)} <span class="squad-you-pill">You</span></div>
+        </div>
+        <span class="squad-vs-badge">VS</span>
+        <div class="squad-vs-side">
+          <div class="squad-avatar" style="background:${esc(friend.avatarColor)};color:${esc(getContrastColor(friend.avatarColor))}">${esc(getSquadInitials(friend.displayName, friend.uid))}</div>
+          <div class="squad-vs-name">${esc(friend.displayName)}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Head-to-Head · ${esc(curWk)}</div>
+      <div class="squad-h2h-list">
+        ${metrics.map((m) => `
+          <div class="squad-h2h-row">
+            <div class="squad-h2h-val num ${m.leader === 'me' ? 'is-lead' : ''}">${esc(fmtMetric(m.me, m.kind))}</div>
+            <div class="squad-h2h-label">${esc(m.label)}</div>
+            <div class="squad-h2h-val num is-right ${m.leader === 'friend' ? 'is-lead' : ''}">${esc(fmtMetric(m.friend, m.kind))}</div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">Shared Top PRs (${sharedPRs.length})</div>
+      ${sharedPRs.length ? `
+        <div class="squad-shared-pr-list">
+          ${sharedPRs.map((sp) => {
+            const delta = formatSquadDeltaKg(sp.me.e1rm, sp.friend.e1rm);
+            const deltaCls = delta.diff > 0 ? 'is-ahead' : delta.diff < 0 ? 'is-behind' : '';
+            return `
+              <div class="squad-shared-pr-card">
+                <div class="row" style="align-items:center;margin-bottom:6px">
+                  <b class="squad-shared-pr-name">${esc(sp.name)}</b>
+                  <span class="squad-delta-pill num ${deltaCls}">${esc(delta.text)}</span>
+                </div>
+                <div class="squad-shared-pr-grid">
+                  <div class="squad-shared-pr-col ${delta.diff > 0 ? 'is-lead' : ''}">
+                    <span class="muted">You</span>
+                    <span class="num val">${esc(formatSquadWeightKg(sp.me.e1rm, 1))}</span>
+                    <span class="muted num" style="font-size:11.5px">${toDisplayWeight(sp.me.weight)}×${sp.me.reps}</span>
+                  </div>
+                  <div class="squad-shared-pr-col is-right ${delta.diff < 0 ? 'is-lead' : ''}">
+                    <span class="muted">${esc(friend.displayName)}</span>
+                    <span class="num val">${esc(formatSquadWeightKg(sp.friend.e1rm, 1))}</span>
+                    <span class="muted num" style="font-size:11.5px">${toDisplayWeight(sp.friend.weight)}×${sp.friend.reps}</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      ` : `<p class="muted">No shared exercises logged yet. Log the same lift as ${esc(friend.displayName)} to compare Est. 1RM side by side.</p>`}
+    </div>
+  `;
+  return renderDetailModalShell(`You vs. ${friend.displayName}`, `${squadAuth.group?.name || 'Squad'} · ${formatRelativeTrained(friend.lastWorkoutAt)}`, body);
+}
+
+function clearSquadAuthFeedbackDOM() {
+  if (!squadAuth.error && !squadAuth.notice) return;
+  squadAuth.error = '';
+  squadAuth.notice = '';
+  const box = $('#squad-auth-feedback');
+  if (box) box.innerHTML = '';
+}
+
+async function handleSquadAuthSubmit() {
+  if (squadAuth.busy) return;
+  const fb = getSquadFirebase();
+  if (!fb || !fb.ready) {
+    squadAuth.error = 'Cloud sign-in is unavailable right now. Local workout logging still works normally.';
+    refreshSquadPanelOnly();
+    return;
+  }
+  const emailInp = $('#squad-email');
+  const pwInp = $('#squad-password');
+  const nameInp = $('#squad-display-name');
+  if (emailInp) squadAuth.email = emailInp.value;
+  if (pwInp) squadAuth.password = pwInp.value;
+  if (nameInp) squadAuth.displayName = nameInp.value;
+
+  const email = squadAuth.email.trim();
+  const password = squadAuth.password;
+  if (!email) {
+    squadAuth.error = 'Please enter your email address.';
+    squadAuth.notice = '';
+    refreshSquadPanelOnly();
+    $('#squad-email')?.focus();
+    return;
+  }
+  if (!password) {
+    squadAuth.error = 'Please enter your password.';
+    squadAuth.notice = '';
+    refreshSquadPanelOnly();
+    $('#squad-password')?.focus();
+    return;
+  }
+
+  squadAuth.busy = true;
+  squadAuth.error = '';
+  squadAuth.notice = '';
+  refreshSquadPanelOnly();
+  try {
+    const user = squadAuth.mode === 'signup'
+      ? await fb.signUp(email, password, squadAuth.displayName, getActiveAccentHex())
+      : await fb.signIn(email, password);
+    squadAuth.user = user;
+    if (user.avatarColor && !squadAuth.avatarColor) {
+      squadAuth.avatarColor = user.avatarColor;
+      squadAuth.profileDraftColor = user.avatarColor;
+    }
+    squadAuth.authReady = true;
+    squadAuth.password = '';
+    squadAuth.showPassword = false;
+    squadAuth.busy = false;
+    if (squadAuth.pointerForUid !== user.uid) {
+      resetSquadGroupState();
+      loadSquadPointer(user);
+    }
+    refreshSquadPanelOnly();
+    toast(squadAuth.mode === 'signup' ? 'Account created & signed in' : 'Signed in');
+  } catch (err) {
+    squadAuth.busy = false;
+    squadAuth.error = fb.mapAuthError(err);
+    refreshSquadPanelOnly();
+  }
+}
+
+async function handleSquadForgotPassword() {
+  if (squadAuth.busy) return;
+  const fb = getSquadFirebase();
+  if (!fb || !fb.ready) {
+    squadAuth.error = 'Cloud sign-in is unavailable right now.';
+    refreshSquadPanelOnly();
+    return;
+  }
+  const emailInp = $('#squad-email');
+  if (emailInp) squadAuth.email = emailInp.value;
+  const email = squadAuth.email.trim();
+  if (!email) {
+    squadAuth.error = 'Please enter your email address first, then tap Forgot Password.';
+    squadAuth.notice = '';
+    refreshSquadPanelOnly();
+    $('#squad-email')?.focus();
+    return;
+  }
+
+  squadAuth.busy = true;
+  squadAuth.error = '';
+  squadAuth.notice = '';
+  refreshSquadPanelOnly();
+  try {
+    await fb.resetPassword(email);
+    squadAuth.busy = false;
+    squadAuth.notice = `Password reset email sent to ${email}. Check your inbox (and spam folder).`;
+    refreshSquadPanelOnly();
+  } catch (err) {
+    squadAuth.busy = false;
+    squadAuth.error = fb.mapAuthError(err);
+    refreshSquadPanelOnly();
+  }
+}
+
+async function handleSquadSignOut() {
+  if (squadAuth.busy) return;
+  const fb = getSquadFirebase();
+  if (!fb) return;
+  squadAuth.busy = true;
+  squadAuth.settingsError = '';
+  render();
+  try {
+    await fb.logout();
+    squadAuth.user = null;
+    squadAuth.password = '';
+    squadAuth.showPassword = false;
+    squadAuth.error = '';
+    squadAuth.notice = '';
+    squadAuth.settingsError = '';
+    squadAuth.busy = false;
+    clearSquadCache();
+    resetSquadGroupState();
+    closeModalSmooth();
+    refreshSquadPanelOnly();
+    toast('Signed out. Local workouts stay on this device.');
+  } catch (err) {
+    squadAuth.busy = false;
+    squadAuth.settingsError = fb.mapAuthError(err);
+    render();
+  }
+}
+
+async function handleSquadCreate() {
+  if (squadAuth.squadBusy || !squadAuth.user) return;
+  const fb = getSquadFirebase();
+  if (!fb || !fb.ready) return;
+  const inp = $('#squad-create-name');
+  if (inp) squadAuth.createName = inp.value;
+  const nameInp = $('#squad-profile-input');
+  if (nameInp) squadAuth.profileDraftName = nameInp.value;
+  const name = fb.normalizeGroupName(squadAuth.createName);
+  if (!name) {
+    squadAuth.createError = 'Please enter a squad name (1–40 characters).';
+    refreshSquadPanelOnly();
+    $('#squad-create-name')?.focus();
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    squadAuth.createError = 'You appear to be offline. Connect to the internet to create a squad.';
+    refreshSquadPanelOnly();
+    return;
+  }
+
+  squadAuth.squadBusy = true;
+  squadAuth.squadBusyAction = 'create';
+  squadAuth.createError = '';
+  squadAuth.joinError = '';
+  squadAuth.squadNotice = '';
+  refreshSquadPanelOnly();
+  try {
+    const profile = {
+      displayName: fb.normalizeDisplayName(getSquadDraftName(), squadAuth.user.email),
+      avatarColor: getSquadDraftColor()
+    };
+    const stats = computeSquadMemberStats(profile);
+    const res = await fb.createGroup(name, stats, profile);
+    squadAuth.user = { ...squadAuth.user, displayName: profile.displayName };
+    squadAuth.profileDraftName = profile.displayName;
+    squadAuth.avatarColor = res.userPointer.avatarColor;
+    squadAuth.profileDraftColor = res.userPointer.avatarColor;
+    squadAuth.group = res.group;
+    squadAuth.groupCode = res.group.code;
+    squadAuth.pointerLoaded = true;
+    squadAuth.pointerForUid = squadAuth.user.uid;
+    squadAuth.createName = '';
+    squadAuth.lastSyncedAt = res.member.updatedAt;
+    squadAuth.pendingSync = false;
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    saveSquadCache();
+    syncSquadListenerLifecycle();
+    refreshSquadPanelOnly();
+    toast(`Squad created! Code: ${res.group.code}`);
+  } catch (err) {
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    squadAuth.createError = fb.mapFirestoreError(err);
+    refreshSquadPanelOnly();
+  }
+}
+
+async function handleSquadJoin() {
+  if (squadAuth.squadBusy || !squadAuth.user) return;
+  const fb = getSquadFirebase();
+  if (!fb || !fb.ready) return;
+  const inp = $('#squad-join-code');
+  if (inp) squadAuth.joinCode = fb.normalizeGroupCode(inp.value).slice(0, 6);
+  const nameInp = $('#squad-profile-input');
+  if (nameInp) squadAuth.profileDraftName = nameInp.value;
+  const code = squadAuth.joinCode;
+  if (!code) {
+    squadAuth.joinError = 'Please enter a 6-character invite code.';
+    refreshSquadPanelOnly();
+    $('#squad-join-code')?.focus();
+    return;
+  }
+  if (!fb.isValidGroupCode(code)) {
+    squadAuth.joinError = 'No squad found with that code';
+    refreshSquadPanelOnly();
+    $('#squad-join-code')?.focus();
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    squadAuth.joinError = 'You appear to be offline. Connect to the internet to join a squad.';
+    refreshSquadPanelOnly();
+    return;
+  }
+
+  squadAuth.squadBusy = true;
+  squadAuth.squadBusyAction = 'join';
+  squadAuth.joinError = '';
+  squadAuth.createError = '';
+  squadAuth.squadNotice = '';
+  refreshSquadPanelOnly();
+  try {
+    const profile = {
+      displayName: fb.normalizeDisplayName(getSquadDraftName(), squadAuth.user.email),
+      avatarColor: getSquadDraftColor()
+    };
+    const stats = computeSquadMemberStats(profile);
+    const res = await fb.joinGroup(code, stats, profile);
+    squadAuth.user = { ...squadAuth.user, displayName: profile.displayName };
+    squadAuth.profileDraftName = profile.displayName;
+    squadAuth.avatarColor = res.userPointer.avatarColor;
+    squadAuth.profileDraftColor = res.userPointer.avatarColor;
+    squadAuth.group = res.group;
+    squadAuth.groupCode = res.group.code;
+    squadAuth.pointerLoaded = true;
+    squadAuth.pointerForUid = squadAuth.user.uid;
+    squadAuth.joinCode = '';
+    squadAuth.lastSyncedAt = res.member.updatedAt;
+    squadAuth.pendingSync = false;
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    saveSquadCache();
+    syncSquadListenerLifecycle();
+    refreshSquadPanelOnly();
+    toast(`Joined ${res.group.name}`);
+  } catch (err) {
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    squadAuth.joinError = err?.code === 'squad/group-not-found' ? 'No squad found with that code' : fb.mapFirestoreError(err);
+    refreshSquadPanelOnly();
+  }
+}
+
+async function handleSquadSaveProfile() {
+  if (squadAuth.squadBusy || !squadAuth.user) return;
+  const fb = getSquadFirebase();
+  if (!fb || !fb.ready) return;
+  const nameInp = $('#squad-settings-name');
+  const rawDraft = nameInp ? nameInp.value : getSquadDraftName();
+  squadAuth.profileDraftName = rawDraft;
+  const profile = {
+    displayName: fb.normalizeDisplayName(rawDraft, squadAuth.user.email),
+    avatarColor: getSquadDraftColor()
+  };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    squadAuth.settingsError = 'You appear to be offline. Connect to the internet to save & sync your profile.';
+    squadAuth.settingsNotice = '';
+    render();
+    return;
+  }
+
+  squadAuth.squadBusy = true;
+  squadAuth.squadBusyAction = 'save-profile';
+  squadAuth.settingsError = '';
+  squadAuth.settingsNotice = '';
+  render();
+  try {
+    const stats = squadAuth.groupCode ? computeSquadMemberStats(profile) : null;
+    const res = await fb.updateUserSquadProfile(profile, squadAuth.groupCode, stats);
+    squadAuth.user = { ...squadAuth.user, displayName: res.userPointer.displayName };
+    squadAuth.profileDraftName = res.userPointer.displayName;
+    squadAuth.avatarColor = res.userPointer.avatarColor;
+    squadAuth.profileDraftColor = res.userPointer.avatarColor;
+    if (res.member?.updatedAt) {
+      squadAuth.lastSyncedAt = res.member.updatedAt;
+      squadAuth.pendingSync = false;
+      const ownIdx = squadAuth.members.findIndex((m) => m.uid === squadAuth.user.uid);
+      if (ownIdx >= 0) squadAuth.members[ownIdx] = res.member;
+    }
+    saveSquadCache();
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    squadAuth.settingsNotice = squadAuth.groupCode ? 'Profile saved & stats synced.' : 'Profile saved.';
+    render();
+    toast(squadAuth.groupCode ? 'Profile saved & synced' : 'Profile saved');
+  } catch (err) {
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    squadAuth.settingsError = fb.mapFirestoreError(err);
+    render();
+  }
+}
+
+async function handleSquadSyncNow() {
+  if (squadAuth.squadBusy || !squadAuth.user || !squadAuth.groupCode) return;
+  const fb = getSquadFirebase();
+  if (!fb || !fb.ready) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    squadAuth.pendingSync = true;
+    saveSquadCache();
+    refreshSquadOfflineNoteDOM();
+    squadAuth.settingsNotice = '';
+    const msg = 'Offline — will sync when connected.';
+    if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') {
+      squadAuth.settingsError = msg;
+      render();
+    } else {
+      squadAuth.squadError = msg;
+      refreshSquadPanelOnly();
+    }
+    return;
+  }
+  squadAuth.squadBusy = true;
+  squadAuth.squadBusyAction = 'sync';
+  squadAuth.squadError = '';
+  squadAuth.squadNotice = '';
+  squadAuth.settingsError = '';
+  squadAuth.settingsNotice = '';
+  if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') render();
+  else refreshSquadPanelOnly();
+  try {
+    const profile = { displayName: squadAuth.user.displayName, avatarColor: getSquadAvatarColor() };
+    const stats = computeSquadMemberStats(profile);
+    const member = await fb.syncMemberStats(squadAuth.groupCode, stats, profile);
+    squadAuth.lastSyncedAt = member.updatedAt;
+    squadAuth.pendingSync = false;
+    saveSquadCache();
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    squadAuth.settingsNotice = 'Stats synced just now.';
+    if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') render();
+    else refreshSquadPanelOnly();
+    toast('Stats synced to squad');
+  } catch (err) {
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    squadAuth.pendingSync = true;
+    saveSquadCache();
+    const msg = (typeof navigator !== 'undefined' && navigator.onLine === false)
+      ? 'Offline — will sync when connected.'
+      : fb.mapFirestoreError(err);
+    if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') {
+      squadAuth.settingsError = msg;
+      render();
+    } else {
+      squadAuth.squadError = msg;
+      refreshSquadPanelOnly();
+    }
+  }
+}
+
+async function handleSquadLeave() {
+  if (squadAuth.squadBusy || !squadAuth.user || !squadAuth.groupCode) return;
+  const fb = getSquadFirebase();
+  if (!fb || !fb.ready) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    squadAuth.settingsError = 'You appear to be offline. Connect to the internet to leave the squad.';
+    render();
+    return;
+  }
+  squadAuth.squadBusy = true;
+  squadAuth.squadBusyAction = 'leave';
+  squadAuth.settingsError = '';
+  render();
+  try {
+    const profile = { displayName: squadAuth.user.displayName, avatarColor: getSquadAvatarColor() };
+    const prevCode = squadAuth.groupCode;
+    stopSquadMembersListener(false);
+    await fb.leaveGroup(prevCode, profile);
+    stopSquadMembersListener(true);
+    squadAuth.groupCode = null;
+    squadAuth.group = null;
+    squadAuth.confirmLeave = false;
+    squadAuth.lastSyncedAt = 0;
+    squadAuth.pendingSync = false;
+    squadAuth.squadError = '';
+    squadAuth.squadNotice = '';
+    squadAuth.settingsError = '';
+    squadAuth.settingsNotice = '';
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    saveSquadCache();
+    closeModalSmooth();
+    refreshSquadPanelOnly();
+    toast('Left squad. Local workouts stay on this device.');
+  } catch (err) {
+    squadAuth.squadBusy = false;
+    squadAuth.squadBusyAction = '';
+    squadAuth.settingsError = fb.mapFirestoreError(err);
+    syncSquadListenerLifecycle();
+    render();
+  }
+}
+
 function viewProgress() {
   const sub = ui.progressSub;
   const subNav = `
@@ -2823,8 +4586,13 @@ function viewProgress() {
       <button class="pill ${sub === 'prs' ? 'active' : ''}" data-action="prog-sub" data-sub="prs">PR Wall</button>
       <button class="pill ${sub === 'muscle' ? 'active' : ''}" data-action="prog-sub" data-sub="muscle">Muscle Sets</button>
       <button class="pill ${sub === 'body' ? 'active' : ''}" data-action="prog-sub" data-sub="body">Body Log</button>
+      <button class="pill ${sub === 'squad' ? 'active' : ''}" data-action="prog-sub" data-sub="squad">Squad</button>
     </div>
   `;
+
+  if (sub === 'squad') {
+    return viewSquad(subNav);
+  }
 
   if (sub === 'prs') {
     return `
@@ -4001,6 +5769,8 @@ function renderActiveDetailModal() {
   if (d.type === 'hero-details') return renderHeroDetailsSheet(d);
   if (d.type === 'hero-timer') return renderHeroTimerSheet(d);
   if (d.type === 'hero-sets') return renderHeroSetManagerSheet(d);
+  if (d.type === 'squad-settings') return renderSquadSettingsSheet();
+  if (d.type === 'squad-friend') return renderSquadFriendSheet(d);
 
   // A) WEEK STREAK CARD
   if (d.type === 'streak') {
@@ -5542,6 +7312,9 @@ document.addEventListener('click', async (e) => {
     }
     openSummaryModal(ui.activeDate, btn);
     await save();
+    squadAuth.editingHistoryDate = null;
+    squadAuth.editingHistorySnapshot = '';
+    triggerSquadAutoSync('finish-workout');
     return;
   }
   if (action === 'open-summary') {
@@ -6359,6 +8132,8 @@ document.addEventListener('click', async (e) => {
   if (action === 'edit-history-day') {
     const targetDate = btn.dataset.date;
     ui.activeDate = targetDate;
+    squadAuth.editingHistoryDate = targetDate;
+    squadAuth.editingHistorySnapshot = buildDayLogsFingerprint(targetDate);
     if (state.logs.some((l) => l.d === targetDate && l.sets && l.sets.length)) {
       ui.splitDay = '';
     }
@@ -6614,6 +8389,8 @@ document.addEventListener('click', async (e) => {
     else if (kind === 'ex-hub') openDetailModal({ type: 'ex-hub', ex: btn.dataset.ex, tab: 'history', showPlates: true });
     else if (kind === 'session') openDetailModal({ type: 'session', date: btn.dataset.date, editingDur: false });
     else if (kind === 'split-blueprint') openDetailModal({ type: 'split-blueprint', sd: btn.dataset.sd });
+    else if (kind === 'squad-settings') { squadAuth.settingsError = ''; squadAuth.settingsNotice = ''; squadAuth.confirmLeave = false; squadAuth.profileDraftName = squadAuth.user?.displayName || ''; squadAuth.profileDraftColor = getSquadAvatarColor(); openDetailModal({ type: 'squad-settings' }); }
+    else if (kind === 'squad-friend') { openDetailModal({ type: 'squad-friend', uid: btn.dataset.uid }); }
     return;
   }
   if (action === 'summary-edit-dur') {
@@ -6784,6 +8561,7 @@ document.addEventListener('click', async (e) => {
     closeModalSmooth();
     toast(`Deleted session (${dt})`);
     await save();
+    triggerSquadAutoSync('history-delete');
     return;
   }
   if (action === 'dm-bp-move') {
@@ -6939,6 +8717,127 @@ document.addEventListener('click', async (e) => {
     haptic(6);
     ui.progressSub = btn.dataset.sub;
     render(true);
+    syncSquadListenerLifecycle();
+    return;
+  }
+  if (action === 'squad-auth-mode') {
+    if (squadAuth.busy) return;
+    haptic(6);
+    squadAuth.mode = btn.dataset.mode === 'signup' ? 'signup' : 'signin';
+    squadAuth.error = '';
+    squadAuth.notice = '';
+    refreshSquadPanelOnly();
+    return;
+  }
+  if (action === 'squad-toggle-pw') {
+    haptic(4);
+    squadAuth.showPassword = !squadAuth.showPassword;
+    const inp = $('#squad-password');
+    if (inp) {
+      inp.type = squadAuth.showPassword ? 'text' : 'password';
+      btn.textContent = squadAuth.showPassword ? 'Hide' : 'Show';
+      btn.setAttribute('aria-label', squadAuth.showPassword ? 'Hide password' : 'Show password');
+    }
+    return;
+  }
+  if (action === 'squad-forgot-pw') {
+    haptic(6);
+    await handleSquadForgotPassword();
+    return;
+  }
+  if (action === 'squad-sign-out') {
+    haptic(10);
+    await handleSquadSignOut();
+    return;
+  }
+  if (action === 'squad-pick-color') {
+    haptic(6);
+    const hex = String(btn.dataset.hex || '').toUpperCase();
+    if (/^#[0-9A-F]{6}$/.test(hex)) {
+      squadAuth.profileDraftColor = hex;
+      if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') {
+        document.querySelectorAll('.detail-modal .squad-swatch').forEach((sw) => {
+          const match = sw.dataset.hex === hex;
+          sw.classList.toggle('is-selected', match);
+          sw.setAttribute('aria-pressed', String(match));
+        });
+      } else {
+        document.querySelectorAll('#squad-root .squad-swatch').forEach((sw) => {
+          const match = sw.dataset.hex === hex;
+          sw.classList.toggle('is-selected', match);
+          sw.setAttribute('aria-pressed', String(match));
+        });
+        const av = $('#squad-onboard-avatar');
+        if (av) {
+          av.style.background = hex;
+          av.style.color = getContrastColor(hex);
+        }
+      }
+    }
+    return;
+  }
+  if (action === 'squad-rank-metric') {
+    haptic(6);
+    const next = btn.dataset.metric;
+    if (next === 'volume' || next === 'streak' || next === 'prs') {
+      squadAuth.rankMetric = next;
+      refreshSquadPanelOnly();
+    }
+    return;
+  }
+  if (action === 'squad-retry-pointer') {
+    haptic(6);
+    if (squadAuth.user) await loadSquadPointer(squadAuth.user, true);
+    return;
+  }
+  if (action === 'squad-sync-now') {
+    haptic(8);
+    await handleSquadSyncNow();
+    return;
+  }
+  if (action === 'squad-leave-prompt') {
+    haptic(8);
+    squadAuth.confirmLeave = true;
+    render();
+    return;
+  }
+  if (action === 'squad-leave-cancel') {
+    haptic(6);
+    squadAuth.confirmLeave = false;
+    render();
+    return;
+  }
+  if (action === 'squad-leave') {
+    haptic(10);
+    await handleSquadLeave();
+    return;
+  }
+  if (action === 'squad-copy-code') {
+    haptic(6);
+    const code = squadAuth.group?.code;
+    if (code) {
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(code);
+          copied = true;
+        }
+      } catch { /* fallback below */ }
+      if (!copied) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = code;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand('copy');
+          ta.remove();
+        } catch { /* ignore */ }
+      }
+      toast(copied ? 'Copied!' : `Code: ${code}`);
+    }
     return;
   }
   if (action === 'mweek-prev' || action === 'mweek-next') {
@@ -7377,6 +9276,11 @@ function importStrongHevyCsv(text) {
 }
 
 document.addEventListener('change', async (e) => {
+  if (e.target.id === 'squad-pr-ex-select') {
+    squadAuth.selectedPREx = e.target.value;
+    refreshSquadPanelOnly();
+    return;
+  }
   if (e.target.dataset?.setField === 'r' || e.target.dataset?.dropField === 'r') {
     const clean = sanitizeRepsInput(e.target.value);
     if (e.target.value !== clean) e.target.value = clean;
@@ -7450,7 +9354,71 @@ document.addEventListener('change', async (e) => {
   }
 });
 
+document.addEventListener('submit', async (e) => {
+  if (!e.target) return;
+  if (e.target.id === 'squad-auth-form') {
+    e.preventDefault();
+    await handleSquadAuthSubmit();
+  } else if (e.target.id === 'squad-create-form') {
+    e.preventDefault();
+    await handleSquadCreate();
+  } else if (e.target.id === 'squad-join-form') {
+    e.preventDefault();
+    await handleSquadJoin();
+  } else if (e.target.id === 'squad-profile-form') {
+    e.preventDefault();
+    await handleSquadSaveProfile();
+  }
+});
+
 document.addEventListener('input', async (e) => {
+  if (e.target.id === 'squad-email') {
+    squadAuth.email = e.target.value;
+    clearSquadAuthFeedbackDOM();
+    return;
+  }
+  if (e.target.id === 'squad-password') {
+    squadAuth.password = e.target.value;
+    clearSquadAuthFeedbackDOM();
+    return;
+  }
+  if (e.target.id === 'squad-display-name') {
+    squadAuth.displayName = e.target.value.slice(0, 30);
+    if (e.target.value.length > 30) e.target.value = squadAuth.displayName;
+    clearSquadAuthFeedbackDOM();
+    return;
+  }
+  if (e.target.id === 'squad-profile-input' || e.target.id === 'squad-settings-name') {
+    const clean = e.target.value.slice(0, 30);
+    squadAuth.profileDraftName = clean;
+    if (e.target.value.length > 30) e.target.value = clean;
+    const av = $('#squad-onboard-avatar');
+    if (av && e.target.id === 'squad-profile-input') {
+      av.textContent = getSquadInitials(clean || squadAuth.user?.displayName, squadAuth.user?.email);
+    }
+    return;
+  }
+  if (e.target.id === 'squad-create-name') {
+    squadAuth.createName = e.target.value.slice(0, 40);
+    if (e.target.value.length > 40) e.target.value = squadAuth.createName;
+    if (squadAuth.createError) {
+      squadAuth.createError = '';
+      const box = $('#squad-create-feedback');
+      if (box) box.innerHTML = '';
+    }
+    return;
+  }
+  if (e.target.id === 'squad-join-code') {
+    const clean = String(e.target.value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    squadAuth.joinCode = clean;
+    if (e.target.value !== clean) e.target.value = clean;
+    if (squadAuth.joinError) {
+      squadAuth.joinError = '';
+      const box = $('#squad-join-feedback');
+      if (box) box.innerHTML = '';
+    }
+    return;
+  }
   if (e.target.id === 'hero-title-input') {
     const dt = ui.detail?.date || ui.activeDate;
     const val = e.target.value;
@@ -8271,6 +10239,7 @@ function setupFluidInteractions() {
     }
     setupAndroidBackButton();
     setupFluidInteractions();
+    initSquadAuth();
     await syncWakeLock();
     render();
   } catch (err) {
