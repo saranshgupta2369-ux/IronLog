@@ -11,6 +11,7 @@ import {
   updateProfile
 } from "firebase/auth";
 import {
+  initializeFirestore,
   getFirestore,
   doc,
   getDoc,
@@ -19,6 +20,34 @@ import {
   collection,
   onSnapshot
 } from "firebase/firestore";
+import {
+  CHUNK_MAX_BYTES,
+  MAX_CHUNKS,
+  BACKUP_SCHEMA_VERSION,
+  ANCHOR_MIN_INTERVAL_MS,
+  BACKUP_SLOTS,
+  getHalfYearPeriod,
+  getCurrentHalfYearPeriod,
+  isValidPeriodKey,
+  canonicalStringify,
+  utf8ByteLength,
+  computeSha256Hex,
+  computeBackupHash,
+  encodePayload,
+  decodePayload,
+  splitIntoUtf8Chunks,
+  prepareBackupDoc,
+  writeBackupDoc,
+  readBackupDoc,
+  copyBackupDoc,
+  deleteBackupDocWithChunks,
+  runSmartSlotBackup,
+  syncClosedArchives,
+  listCloudBackupMetadata,
+  loadFullCloudBackup,
+  getBackupSlotRef,
+  getArchiveRef
+} from "./cloudBackup.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyDamK1vZvBbtWpRpuHlcTJIajUQqpuwGBY",
@@ -38,7 +67,13 @@ let initError = null;
 try {
   firebaseApp = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
   auth = getAuth(firebaseApp);
-  db = getFirestore(firebaseApp);
+  try {
+    db = initializeFirestore(firebaseApp, {
+      experimentalAutoDetectLongPolling: true
+    });
+  } catch {
+    db = getFirestore(firebaseApp);
+  }
 
   // Ensure session persists across app restarts inside Android WebView / browsers
   setPersistence(auth, browserLocalPersistence).catch(() => {});
@@ -552,9 +587,117 @@ export function subscribeGroupMembers(rawCode, onData, onError) {
   );
 }
 
+export async function saveBackupSlot(slot, payloadSpec) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  const parentRef = getBackupSlotRef(db, uid, slot);
+  const prepared = await prepareBackupDoc(payloadSpec);
+  return writeBackupDoc(db, parentRef, prepared);
+}
+
+export async function loadBackupSlot(slot) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  return readBackupDoc(getBackupSlotRef(db, uid, slot));
+}
+
+export async function getBackupSlotMeta(slot) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  const snap = await getDoc(getBackupSlotRef(db, uid, slot));
+  return snap.exists() ? (snap.data() || null) : null;
+}
+
+export async function saveArchivePeriod(periodKey, payloadSpec) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  const parentRef = getArchiveRef(db, uid, periodKey);
+  const prepared = await prepareBackupDoc({ ...payloadSpec, docType: "archive", periodKey });
+  return writeBackupDoc(db, parentRef, prepared);
+}
+
+export async function loadArchivePeriod(periodKey) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  return readBackupDoc(getArchiveRef(db, uid, periodKey));
+}
+
+export async function getArchivePeriodMeta(periodKey) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  const snap = await getDoc(getArchiveRef(db, uid, periodKey));
+  return snap.exists() ? (snap.data() || null) : null;
+}
+
+export async function runSmartBackup(options) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  return runSmartSlotBackup(db, uid, options);
+}
+
+export async function runClosedArchiveSync(options) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  return syncClosedArchives(db, uid, options);
+}
+
+export async function deleteBackupSlot(slot) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  return deleteBackupDocWithChunks(db, getBackupSlotRef(db, uid, slot));
+}
+
+export async function deleteArchivePeriod(periodKey) {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  return deleteBackupDocWithChunks(db, getArchiveRef(db, uid, periodKey));
+}
+
+export async function listBackupMetadata() {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  return listCloudBackupMetadata(db, uid);
+}
+
+export async function restoreFullCloudBackup(preloadedMeta = null, activeSlot = "latest") {
+  assertDbReady();
+  const uid = assertSignedInUid();
+  return loadFullCloudBackup(db, uid, preloadedMeta, activeSlot);
+}
+
 export { firebaseApp, auth, db };
 
 if (typeof window !== "undefined") {
+  window.IronLogCloudBackup = {
+    CHUNK_MAX_BYTES,
+    MAX_CHUNKS,
+    BACKUP_SCHEMA_VERSION,
+    ANCHOR_MIN_INTERVAL_MS,
+    BACKUP_SLOTS,
+    getHalfYearPeriod,
+    getCurrentHalfYearPeriod,
+    isValidPeriodKey,
+    canonicalStringify,
+    utf8ByteLength,
+    computeSha256Hex,
+    computeBackupHash,
+    encodePayload,
+    decodePayload,
+    splitIntoUtf8Chunks,
+    prepareBackupDoc,
+    saveBackupSlot,
+    loadBackupSlot,
+    getBackupSlotMeta,
+    deleteBackupSlot,
+    saveArchivePeriod,
+    loadArchivePeriod,
+    getArchivePeriodMeta,
+    deleteArchivePeriod,
+    runSmartBackup,
+    runClosedArchiveSync,
+    listBackupMetadata,
+    restoreFullCloudBackup
+  };
   window.IronLogFirebase = {
     firebaseApp,
     auth,

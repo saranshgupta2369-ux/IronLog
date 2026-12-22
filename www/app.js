@@ -1221,6 +1221,12 @@ function switchTab(nextTab, animate = true, needsRender = false) {
   if (typeof syncSquadListenerLifecycle === 'function') {
     syncSquadListenerLifecycle();
   }
+  if (nextTab === 'squad' && typeof refreshSquadPanelOnly === 'function') {
+    refreshSquadPanelOnly();
+  }
+  if (nextTab === 'settings' && typeof refreshCloudBackupMetadataOnOpen === 'function') {
+    refreshCloudBackupMetadataOnOpen();
+  }
 
   const nextPanel = getTabPanel(nextTab);
   if (needsRender || !nextPanel) {
@@ -3044,6 +3050,8 @@ function flushHistoryEditSyncIfChanged() {
   squadAuth.editingHistorySnapshot = '';
   if (buildDayLogsFingerprint(dt) !== prevSnap) {
     triggerSquadAutoSync('history-edit');
+    markCloudArchiveDriftForDate(dt);
+    scheduleCloudCatchupSync('history-edit', dt);
   }
 }
 
@@ -3417,9 +3425,15 @@ function getEffectiveSquadMembers() {
   return list;
 }
 
-function isSquadLive() {
+function getSquadConnState() {
   const online = typeof navigator === 'undefined' || navigator.onLine !== false;
-  return online && squadAuth.membersLoaded && !squadAuth.membersError && !squadAuth.membersFromCache;
+  if (!online || squadAuth.membersError) return 'offline';
+  if (squadAuth.membersLoaded && !squadAuth.membersFromCache) return 'live';
+  return 'connecting';
+}
+
+function isSquadLive() {
+  return getSquadConnState() === 'live';
 }
 
 function refreshSquadPanelOnly() {
@@ -3646,9 +3660,12 @@ function initSquadAuth() {
     if (!user) {
       if (prevUid) clearSquadCache();
       resetSquadGroupState();
+      resetCloudBackupSessionState();
     } else if (prevUid !== nextUid) {
       resetSquadGroupState();
+      ensureCloudBackupStateForUid(nextUid);
       loadSquadPointer(user);
+      scheduleEmptyDataWipeGuard(user);
     }
 
     if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') {
@@ -3671,10 +3688,13 @@ function initSquadAuth() {
         : (isOnline ? 'Online' : 'Offline');
       el.innerHTML = `<span class="squad-status-dot" aria-hidden="true"></span>${label}`;
     });
-    const live = isOnline && isSquadLive();
+    const connState = getSquadConnState();
+    const connLabel = connState === 'live' ? 'Live' : connState === 'connecting' ? 'Connecting' : 'Offline';
+    const connCls = connState === 'live' ? '' : connState === 'connecting' ? 'is-connecting' : 'is-offline';
     document.querySelectorAll('#squad-root .squad-live-pill').forEach((el) => {
-      el.classList.toggle('is-offline', !live);
-      el.innerHTML = `<span class="squad-live-dot" aria-hidden="true"></span>${live ? 'Live' : 'Offline'}`;
+      el.classList.remove('is-offline', 'is-connecting');
+      if (connCls) el.classList.add(connCls);
+      el.innerHTML = `<span class="squad-live-dot" aria-hidden="true"></span>${connLabel}`;
     });
     refreshSquadOfflineNoteDOM();
     if (isOnline && squadAuth.pendingSync && squadAuth.user && squadAuth.groupCode) {
@@ -3826,7 +3846,9 @@ function viewSquadPodium(ranked, metric) {
 function viewSquadLeaderboard() {
   const user = squadAuth.user;
   const group = squadAuth.group;
-  const live = isSquadLive();
+  const connState = getSquadConnState();
+  const connLabel = connState === 'live' ? 'Live' : connState === 'connecting' ? 'Connecting' : 'Offline';
+  const connCls = connState === 'live' ? '' : connState === 'connecting' ? 'is-connecting' : 'is-offline';
   const metric = squadAuth.rankMetric || 'volume';
   const curWk = getISOWeekKey(today());
   const members = getEffectiveSquadMembers();
@@ -3850,7 +3872,7 @@ function viewSquadLeaderboard() {
         <div class="squad-lb-title-wrap">
           <div class="squad-lb-title">${esc(group.name)}</div>
           <div class="squad-lb-meta-row">
-            <span class="squad-live-pill ${live ? '' : 'is-offline'}"><span class="squad-live-dot" aria-hidden="true"></span>${live ? 'Live' : 'Offline'}</span>
+            <span class="squad-live-pill ${connCls}"><span class="squad-live-dot" aria-hidden="true"></span>${connLabel}</span>
             <span class="muted num" style="font-size:11.5px">${members.length} ${members.length === 1 ? 'member' : 'members'} · ${esc(curWk)}</span>
           </div>
         </div>
@@ -4732,6 +4754,1517 @@ function viewProgress() {
   `;
 }
 
+// --- Hybrid Half-Year Archive & 3-Slot Cloud Backup (Firestore Spark $0) ---
+const CLOUD_BACKUP_PREFS_KEY = 'ironlog_cloud_backup_prefs_v1';
+const CLOUD_BACKUP_STATE_KEY = 'ironlog_cloud_backup_state_v1';
+const VALID_TRIGGER_MODES = new Set(['both', 'finish', 'start']);
+
+function loadCloudBackupPrefs() {
+  try {
+    const raw = localStorage.getItem(CLOUD_BACKUP_PREFS_KEY);
+    if (!raw) return { includeTheme: false, autoEnabled: true, triggerMode: 'both', lastCloudBackupAt: 0, lastPeriodKey: '' };
+    const parsed = JSON.parse(raw);
+    const mode = VALID_TRIGGER_MODES.has(parsed?.triggerMode) ? parsed.triggerMode : 'both';
+    return {
+      includeTheme: Boolean(parsed?.includeTheme),
+      autoEnabled: parsed?.autoEnabled !== false,
+      triggerMode: mode,
+      lastCloudBackupAt: Number(parsed?.lastCloudBackupAt) || 0,
+      lastPeriodKey: typeof parsed?.lastPeriodKey === 'string' ? parsed.lastPeriodKey : ''
+    };
+  } catch {
+    return { includeTheme: false, autoEnabled: true, triggerMode: 'both', lastCloudBackupAt: 0, lastPeriodKey: '' };
+  }
+}
+
+function formatCloudBytes(bytes) {
+  const b = Math.max(0, Number(bytes) || 0);
+  if (b < 1024) return `${Math.round(b)} B`;
+  const kb = b / 1024;
+  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  return `${(kb / 1024).toFixed(2)} MB`;
+}
+
+function formatCloudDateTime(ms) {
+  const n = Number(ms) || 0;
+  if (!n) return 'Never';
+  return new Date(n).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function summarizeBackupMeta(m) {
+  if (!m || typeof m !== 'object') return null;
+  return {
+    periodKey: String(m.periodKey || ''),
+    workoutCount: Math.max(0, Math.round(Number(m.workoutCount) || 0)),
+    prCount: Math.max(0, Math.round(Number(m.prCount) || 0)),
+    lastWorkoutDate: String(m.lastWorkoutDate || ''),
+    byteSize: Math.max(0, Math.round(Number(m.byteSize) || 0)),
+    rawByteSize: Math.max(0, Math.round(Number(m.rawByteSize) || 0)),
+    encoding: String(m.encoding || 'json'),
+    chunked: Boolean(m.chunked),
+    chunkCount: Math.max(0, Math.round(Number(m.chunkCount) || 0)),
+    createdAt: Number(m.createdAt) || 0,
+    updatedAt: Number(m.updatedAt) || 0,
+    hash: String(m.hash || ''),
+    remoteHash: String(m.hash || m.remoteHash || '')
+  };
+}
+
+function getTotalCloudBytesUsed() {
+  let total = 0;
+  Object.values(cloudBackupState.cachedSlotMeta || {}).forEach((m) => {
+    total += Math.max(0, Number(m?.byteSize) || 0);
+  });
+  Object.values(cloudBackupState.archiveMeta || {}).forEach((m) => {
+    total += Math.max(0, Number(m?.byteSize) || 0);
+  });
+  return total;
+}
+
+function hasAnyCachedCloudBackup() {
+  const slots = cloudBackupState.cachedSlotMeta || {};
+  const archs = cloudBackupState.archiveMeta || {};
+  return Boolean(
+    (slots.latest && slots.latest.workoutCount > 0) ||
+    Object.values(archs).some((a) => (Number(a?.workoutCount) || 0) > 0) ||
+    cloudBackupUI.wipeGuard.summary?.hasAnyWorkoutData
+  );
+}
+
+function emptyCloudBackupState(uid = '') {
+  return {
+    uid: String(uid || ''),
+    archiveHashes: {},
+    archiveDrift: {},
+    archiveMeta: {},
+    cachedSlotMeta: {},
+    pendingBackup: false,
+    cloudBackupCheckedForUid: '',
+    lastRolloverCheckAt: 0,
+    lastKnownTotalWorkouts: 0
+  };
+}
+
+function loadCloudBackupState() {
+  try {
+    const raw = localStorage.getItem(CLOUD_BACKUP_STATE_KEY);
+    if (!raw) return emptyCloudBackupState();
+    const parsed = JSON.parse(raw);
+    return {
+      uid: typeof parsed?.uid === 'string' ? parsed.uid : '',
+      archiveHashes: parsed?.archiveHashes && typeof parsed.archiveHashes === 'object' ? parsed.archiveHashes : {},
+      archiveDrift: parsed?.archiveDrift && typeof parsed.archiveDrift === 'object' ? parsed.archiveDrift : {},
+      archiveMeta: parsed?.archiveMeta && typeof parsed.archiveMeta === 'object' ? parsed.archiveMeta : {},
+      cachedSlotMeta: parsed?.cachedSlotMeta && typeof parsed.cachedSlotMeta === 'object' ? parsed.cachedSlotMeta : {},
+      pendingBackup: Boolean(parsed?.pendingBackup),
+      cloudBackupCheckedForUid: typeof parsed?.cloudBackupCheckedForUid === 'string' ? parsed.cloudBackupCheckedForUid : '',
+      lastRolloverCheckAt: Number(parsed?.lastRolloverCheckAt) || 0,
+      lastKnownTotalWorkouts: Math.max(0, Math.round(Number(parsed?.lastKnownTotalWorkouts) || 0))
+    };
+  } catch {
+    return emptyCloudBackupState();
+  }
+}
+
+const cloudBackupPrefs = loadCloudBackupPrefs();
+let cloudBackupState = loadCloudBackupState();
+const cloudBackupUI = {
+  busy: false,
+  autoInFlight: false,
+  autoFollowup: null,
+  rewritingPeriod: '',
+  rolloverInFlight: false,
+  rolloverDoneForUid: null,
+  rolloverTimer: null,
+  catchupTimer: null,
+  settingsMetaFetchedForUid: null,
+  settingsMetaInFlight: false,
+  statusMsg: '',
+  errorMsg: '',
+  wipeGuard: {
+    checking: false,
+    blocked: false,
+    summary: null,
+    error: '',
+    restoring: false,
+    timer: null
+  }
+};
+
+function saveCloudBackupPrefs() {
+  try {
+    localStorage.setItem(CLOUD_BACKUP_PREFS_KEY, JSON.stringify(cloudBackupPrefs));
+  } catch { /* ignore */ }
+}
+
+function saveCloudBackupState() {
+  try {
+    localStorage.setItem(CLOUD_BACKUP_STATE_KEY, JSON.stringify(cloudBackupState));
+  } catch { /* ignore */ }
+}
+
+function ensureCloudBackupStateForUid(uid) {
+  const safeUid = String(uid || '');
+  if (!safeUid) return;
+  if (cloudBackupState.uid !== safeUid) {
+    cloudBackupState = emptyCloudBackupState(safeUid);
+    saveCloudBackupState();
+  }
+}
+
+function resetCloudBackupSessionState() {
+  clearTimeout(cloudBackupUI.rolloverTimer);
+  clearTimeout(cloudBackupUI.catchupTimer);
+  clearTimeout(cloudBackupUI.wipeGuard.timer);
+  cloudBackupUI.rolloverTimer = null;
+  cloudBackupUI.catchupTimer = null;
+  cloudBackupUI.wipeGuard.timer = null;
+  cloudBackupUI.rolloverDoneForUid = null;
+  cloudBackupUI.settingsMetaFetchedForUid = null;
+  cloudBackupUI.settingsMetaInFlight = false;
+  cloudBackupUI.autoFollowup = null;
+  cloudBackupUI.rewritingPeriod = '';
+  cloudBackupUI.statusMsg = '';
+  cloudBackupUI.errorMsg = '';
+  cloudBackupUI.wipeGuard.checking = false;
+  cloudBackupUI.wipeGuard.blocked = false;
+  cloudBackupUI.wipeGuard.summary = null;
+  cloudBackupUI.wipeGuard.error = '';
+  cloudBackupUI.wipeGuard.restoring = false;
+}
+
+function getCloudBackupAPI() {
+  return window.IronLogCloudBackup || null;
+}
+
+function isNetworkBackupError(err) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code.includes('unavailable') ||
+    code.includes('network') ||
+    code.includes('deadline-exceeded') ||
+    msg.includes('offline') ||
+    msg.includes('network') ||
+    msg.includes('failed to fetch')
+  );
+}
+
+function getTotalLocalWorkoutCount() {
+  const dates = new Set();
+  (state?.logs || []).forEach((l) => {
+    if (l?.d && Array.isArray(l.sets) && l.sets.length) dates.add(l.d);
+  });
+  return dates.size;
+}
+
+function isWipeGuardBlocking(uid = squadAuth.user?.uid) {
+  if (!uid) return false;
+  if (cloudBackupUI.wipeGuard.blocked) return true;
+  if (getTotalLocalWorkoutCount() === 0 && cloudBackupState.cloudBackupCheckedForUid !== uid) {
+    return true;
+  }
+  return false;
+}
+
+function passesCloudBackupWipeGuard() {
+  const uid = squadAuth.user?.uid;
+  if (uid && isWipeGuardBlocking(uid)) return false;
+  const localCount = getTotalLocalWorkoutCount();
+  if (localCount > 0) {
+    if (localCount > (cloudBackupState.lastKnownTotalWorkouts || 0)) {
+      cloudBackupState.lastKnownTotalWorkouts = localCount;
+      saveCloudBackupState();
+    }
+    return true;
+  }
+  return Boolean(uid && cloudBackupState.cloudBackupCheckedForUid === uid);
+}
+
+function getActiveDraftWorkoutDates(explicitActiveSessionId = null) {
+  const activeDates = new Set();
+  if (explicitActiveSessionId && typeof explicitActiveSessionId === 'string') {
+    activeDates.add(explicitActiveSessionId);
+  }
+  const sessions = state?.sessions;
+  if (sessions && typeof sessions === 'object') {
+    Object.entries(sessions).forEach(([dt, sess]) => {
+      if (sess && sess.activeStart) activeDates.add(dt);
+    });
+  }
+  return activeDates;
+}
+
+function filterDateMapByPeriod(obj, periodKey, api, excludedDates = null) {
+  const out = {};
+  if (!obj || typeof obj !== 'object') return out;
+  Object.entries(obj).forEach(([dt, val]) => {
+    if (api.getHalfYearPeriod(dt) !== periodKey) return;
+    if (excludedDates && excludedDates.has(dt)) return;
+    out[dt] = val;
+  });
+  return out;
+}
+
+function buildCloudPeriodPayload(periodKey, opts = {}) {
+  const api = getCloudBackupAPI();
+  const isCurrent = periodKey === api.getCurrentHalfYearPeriod();
+  const excludeActiveDraft = opts.excludeActiveDraft !== undefined ? Boolean(opts.excludeActiveDraft) : isCurrent;
+  const excludedDates = excludeActiveDraft ? getActiveDraftWorkoutDates(opts.activeSessionId || null) : null;
+
+  const logs = (state?.logs || []).filter((l) => {
+    if (!l || api.getHalfYearPeriod(l.d) !== periodKey) return false;
+    if (excludedDates && excludedDates.has(l.d)) return false;
+    return true;
+  });
+  const workoutDates = new Set();
+  const workingExercises = new Set();
+  let lastWorkoutDate = '';
+  logs.forEach((l) => {
+    if (!Array.isArray(l.sets) || !l.sets.length) return;
+    workoutDates.add(l.d);
+    if (l.d > lastWorkoutDate) lastWorkoutDate = l.d;
+    if (l.sets.some((s) => s && !isWarmupSet(s))) {
+      workingExercises.add(normalizeExerciseKey(l.ex));
+    }
+  });
+  const dataObj = {
+    periodKey,
+    logs,
+    sessions: filterDateMapByPeriod(state?.sessions, periodKey, api, excludedDates),
+    exOrder: filterDateMapByPeriod(state?.exOrder, periodKey, api, excludedDates),
+    supersets: filterDateMapByPeriod(state?.supersets, periodKey, api, excludedDates),
+    hiddenEx: filterDateMapByPeriod(state?.hiddenEx, periodKey, api, excludedDates),
+    swappedEx: filterDateMapByPeriod(state?.swappedEx, periodKey, api, excludedDates),
+    dayTags: filterDateMapByPeriod(state?.dayTags, periodKey, api, excludedDates),
+    bodyLogs: (state?.bodyLogs || []).filter((b) => b && api.getHalfYearPeriod(b.d) === periodKey),
+    proteinLogs: filterDateMapByPeriod(state?.protein?.logs, periodKey, api, null)
+  };
+  return {
+    docType: opts.docType || 'slot',
+    periodKey,
+    dataObj,
+    workoutCount: workoutDates.size,
+    prCount: workingExercises.size,
+    lastWorkoutDate
+  };
+}
+
+function buildCloudConfigPayload() {
+  const includeTheme = Boolean(cloudBackupPrefs.includeTheme);
+  const dataObj = {
+    sp: Array.isArray(state?.sp) ? state.sp : [],
+    ex: Array.isArray(state?.ex) ? state.ex : [],
+    exNotes: state?.exNotes && typeof state.exNotes === 'object' ? state.exNotes : {},
+    muscleTargets: detailPrefs?.muscleTargets && typeof detailPrefs.muscleTargets === 'object' ? detailPrefs.muscleTargets : {},
+    weeklyGoal: Math.min(7, Math.max(1, Math.round(Number(detailPrefs?.weeklyGoal) || 1))),
+    protein: {
+      target: Number(state?.protein?.target) || 150,
+      presets: Array.isArray(state?.protein?.presets) ? state.protein.presets : []
+    },
+    unit: state?.unit === 'lbs' ? 'lbs' : 'kg',
+    restSeconds: Number(state?.restSeconds) || 90,
+    keepAwake: Boolean(state?.keepAwake),
+    autoRestOnComplete: detailPrefs?.autoRestOnComplete !== false,
+    restAlertEnabled: detailPrefs?.restAlertEnabled !== false,
+    compactPill: Boolean(detailPrefs?.compactPill),
+    hidePillOnScroll: Boolean(detailPrefs?.hidePillOnScroll)
+  };
+  if (includeTheme) {
+    dataObj.themeSettings = {
+      mode: state?.theme === 'light' ? 'light' : 'dark',
+      darkAccent: accentPrefs?.dark || DEFAULT_ACCENTS.dark,
+      lightAccent: accentPrefs?.light || DEFAULT_ACCENTS.light
+    };
+  }
+  return {
+    docType: 'config',
+    periodKey: 'global',
+    dataObj,
+    workoutCount: 0,
+    prCount: 0,
+    lastWorkoutDate: ''
+  };
+}
+
+function getAllClosedPeriods(currentPeriod, includeKnownSynced = false) {
+  const api = getCloudBackupAPI();
+  const periods = new Set();
+  (state?.logs || []).forEach((l) => {
+    const p = api.getHalfYearPeriod(l?.d);
+    if (p && p < currentPeriod) periods.add(p);
+  });
+  (state?.bodyLogs || []).forEach((b) => {
+    const p = api.getHalfYearPeriod(b?.d);
+    if (p && p < currentPeriod) periods.add(p);
+  });
+  if (includeKnownSynced) {
+    Object.keys(cloudBackupState.archiveHashes || {}).forEach((p) => {
+      if (api.isValidPeriodKey(p) && p < currentPeriod) periods.add(p);
+    });
+    Object.keys(cloudBackupState.archiveMeta || {}).forEach((p) => {
+      if (api.isValidPeriodKey(p) && p < currentPeriod) periods.add(p);
+    });
+  }
+  return [...periods].sort();
+}
+
+function applyClosedArchiveSyncResults(results) {
+  let created = 0;
+  let drifted = 0;
+  (results || []).forEach((r) => {
+    if (!r?.periodKey) return;
+    const prevMeta = cloudBackupState.archiveMeta[r.periodKey] || {};
+    cloudBackupState.archiveMeta[r.periodKey] = summarizeBackupMeta(r.meta) || prevMeta;
+    if (r.status === 'created') {
+      cloudBackupState.archiveHashes[r.periodKey] = r.localHash;
+      delete cloudBackupState.archiveDrift[r.periodKey];
+      created += 1;
+    } else if (r.status === 'synced') {
+      cloudBackupState.archiveHashes[r.periodKey] = r.remoteHash;
+      delete cloudBackupState.archiveDrift[r.periodKey];
+    } else if (r.status === 'drift') {
+      cloudBackupState.archiveDrift[r.periodKey] = true;
+      drifted += 1;
+    }
+  });
+  saveCloudBackupState();
+  return { created, drifted };
+}
+
+function scheduleCloudBackupRolloverCheck(reason = 'app-open') {
+  const uid = squadAuth.user?.uid;
+  if (!uid || cloudBackupUI.rolloverDoneForUid === uid) return;
+  clearTimeout(cloudBackupUI.rolloverTimer);
+  cloudBackupUI.rolloverTimer = setTimeout(() => {
+    cloudBackupUI.rolloverTimer = null;
+    checkCloudBackupRolloverAndArchives(reason);
+  }, 1200);
+}
+
+async function checkCloudBackupRolloverAndArchives(reason = 'app-open') {
+  const api = getCloudBackupAPI();
+  const uid = squadAuth.user?.uid;
+  if (!api || !uid || !state) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (cloudBackupUI.rolloverInFlight || cloudBackupUI.busy) return;
+  ensureCloudBackupStateForUid(uid);
+  if (!passesCloudBackupWipeGuard()) return;
+
+  cloudBackupUI.rolloverInFlight = true;
+  try {
+    const now = Date.now();
+    const curPeriod = api.getCurrentHalfYearPeriod(new Date(now));
+    const closedPeriods = getAllClosedPeriods(curPeriod, true);
+    const specs = closedPeriods
+      .map((p) => buildCloudPeriodPayload(p, { docType: 'archive', excludeActiveDraft: false }))
+      .filter((s) => s.workoutCount > 0 || s.dataObj.bodyLogs.length > 0 || Boolean(cloudBackupState.archiveHashes[s.periodKey]));
+
+    if (specs.length) {
+      const results = await api.runClosedArchiveSync({
+        currentPeriodKey: curPeriod,
+        closedPeriodSpecs: specs,
+        now
+      });
+      if (squadAuth.user?.uid !== uid) return;
+      applyClosedArchiveSyncResults(results);
+    }
+
+    cloudBackupState.lastRolloverCheckAt = now;
+    saveCloudBackupState();
+    cloudBackupUI.rolloverDoneForUid = uid;
+    if (ui.tab === 'settings' && !ui.settingsSub) render();
+  } catch {
+    // Silent on app open; never block workout logging or show intrusive popups
+  } finally {
+    cloudBackupUI.rolloverInFlight = false;
+  }
+}
+
+async function markCloudArchiveDriftForDate(dt) {
+  const api = getCloudBackupAPI();
+  const uid = squadAuth.user?.uid;
+  if (!api || !dt || !state) return;
+  const periodKey = api.getHalfYearPeriod(dt);
+  if (!periodKey || periodKey >= api.getCurrentHalfYearPeriod()) return;
+  if (uid) ensureCloudBackupStateForUid(uid);
+  const syncedHash = cloudBackupState.archiveHashes?.[periodKey];
+  if (!syncedHash) return;
+
+  try {
+    const spec = buildCloudPeriodPayload(periodKey, { docType: 'archive', excludeActiveDraft: false });
+    const localHash = await api.computeBackupHash(spec.dataObj);
+    if (localHash !== syncedHash) {
+      cloudBackupState.archiveDrift[periodKey] = true;
+    } else {
+      delete cloudBackupState.archiveDrift[periodKey];
+    }
+    saveCloudBackupState();
+    if (ui.tab === 'settings' && !ui.settingsSub) render();
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function rewriteCloudArchive(periodKey) {
+  if (cloudBackupUI.busy || cloudBackupUI.rewritingPeriod) return;
+  const api = getCloudBackupAPI();
+  if (!api || !squadAuth.user) {
+    cloudBackupUI.errorMsg = 'Sign in on the Squad tab first.';
+    render();
+    return;
+  }
+  if (!api.isValidPeriodKey(periodKey)) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    cloudBackupUI.errorMsg = 'You are offline. Local data is safe — try again when connected.';
+    render();
+    return;
+  }
+  const spec = buildCloudPeriodPayload(periodKey, { docType: 'archive', excludeActiveDraft: false });
+  if (!confirm(`Rewrite cloud archive ${periodKey} (${spec.workoutCount} workouts) with your current local data?`)) {
+    return;
+  }
+
+  ensureCloudBackupStateForUid(squadAuth.user.uid);
+  cloudBackupUI.rewritingPeriod = periodKey;
+  cloudBackupUI.errorMsg = '';
+  cloudBackupUI.statusMsg = `Rewriting archive ${periodKey}...`;
+  render();
+  try {
+    const now = Date.now();
+    const savedMeta = await api.saveArchivePeriod(periodKey, {
+      ...spec,
+      docType: 'archive',
+      createdAt: now,
+      updatedAt: now
+    });
+    cloudBackupState.archiveHashes[periodKey] = savedMeta.hash;
+    delete cloudBackupState.archiveDrift[periodKey];
+    cloudBackupState.archiveMeta[periodKey] = summarizeBackupMeta(savedMeta);
+    saveCloudBackupState();
+    cloudBackupUI.rewritingPeriod = '';
+    cloudBackupUI.statusMsg = `Rewrote archive ${periodKey}`;
+    toast(`Archive ${periodKey} updated`);
+    render();
+  } catch (err) {
+    cloudBackupUI.rewritingPeriod = '';
+    cloudBackupUI.statusMsg = '';
+    const fb = getSquadFirebase();
+    cloudBackupUI.errorMsg = fb?.mapFirestoreError ? fb.mapFirestoreError(err) : (err?.message || 'Failed to rewrite archive.');
+    render();
+  }
+}
+
+async function runManualCloudBackup() {
+  if (cloudBackupUI.busy || cloudBackupUI.rewritingPeriod) return;
+  const api = getCloudBackupAPI();
+  if (!api || !squadAuth.user) {
+    cloudBackupUI.errorMsg = 'Sign in on the Squad tab first.';
+    render();
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    cloudBackupUI.errorMsg = 'You are offline. Local data is safe — try again when connected.';
+    render();
+    return;
+  }
+  ensureCloudBackupStateForUid(squadAuth.user.uid);
+  if (!passesCloudBackupWipeGuard()) {
+    cloudBackupUI.errorMsg = 'Backup paused: local workout history is empty while previous backups exist.';
+    render();
+    return;
+  }
+
+  cloudBackupUI.busy = true;
+  cloudBackupUI.errorMsg = '';
+  cloudBackupUI.statusMsg = 'Checking changes & uploading...';
+  render();
+  try {
+    const now = Date.now();
+    const curPeriod = api.getCurrentHalfYearPeriod(new Date(now));
+    const periodSpec = buildCloudPeriodPayload(curPeriod, { docType: 'slot', excludeActiveDraft: true });
+    const configSpec = buildCloudConfigPayload();
+
+    const slotResult = await api.runSmartBackup({
+      currentPeriodKey: curPeriod,
+      periodSpec,
+      configSpec,
+      now,
+      ensureClosedArchive: async (oldPeriodKey) => {
+        const localOld = buildCloudPeriodPayload(oldPeriodKey, { docType: 'archive', excludeActiveDraft: false });
+        if (localOld.workoutCount > 0 || localOld.dataObj.bodyLogs.length > 0) {
+          const saved = await api.saveArchivePeriod(oldPeriodKey, { ...localOld, docType: 'archive', createdAt: now, updatedAt: now });
+          cloudBackupState.archiveHashes[oldPeriodKey] = saved.hash;
+          delete cloudBackupState.archiveDrift[oldPeriodKey];
+          cloudBackupState.archiveMeta[oldPeriodKey] = summarizeBackupMeta(saved);
+          saveCloudBackupState();
+          return true;
+        }
+        return false; // Let runSmartSlotBackup copy the stale latest doc safely
+      }
+    });
+
+    const closedPeriods = getAllClosedPeriods(curPeriod, true);
+    const closedSpecs = closedPeriods
+      .map((p) => buildCloudPeriodPayload(p, { docType: 'archive', excludeActiveDraft: false }))
+      .filter((s) => s.workoutCount > 0 || s.dataObj.bodyLogs.length > 0 || Boolean(cloudBackupState.archiveHashes[s.periodKey]));
+    let archSummary = { created: 0, drifted: 0 };
+    if (closedSpecs.length) {
+      const archResults = await api.runClosedArchiveSync({
+        currentPeriodKey: curPeriod,
+        closedPeriodSpecs: closedSpecs,
+        now
+      });
+      archSummary = applyClosedArchiveSyncResults(archResults);
+    }
+
+    cloudBackupPrefs.lastCloudBackupAt = now;
+    cloudBackupPrefs.lastPeriodKey = curPeriod;
+    saveCloudBackupPrefs();
+
+    // Refresh slot/archive metadata cache so sizes & rows stay accurate
+    try {
+      const fresh = await api.listBackupMetadata();
+      cacheMetadataSummary(fresh);
+      cloudBackupUI.settingsMetaFetchedForUid = squadAuth.user.uid;
+    } catch {
+      if (slotResult.latestMeta) cloudBackupState.cachedSlotMeta.latest = summarizeBackupMeta(slotResult.latestMeta);
+      if (slotResult.configMeta) cloudBackupState.cachedSlotMeta.config = summarizeBackupMeta(slotResult.configMeta);
+      saveCloudBackupState();
+    }
+    cloudBackupState.pendingBackup = false;
+    saveCloudBackupState();
+
+    const parts = [];
+    if (slotResult.slotAction === 'skipped-unchanged') parts.push('Already up to date');
+    else if (slotResult.promotedAnchor) parts.push(`Backed up ${curPeriod} (rotated previous & anchor)`);
+    else if (slotResult.promotedPrevious) parts.push(`Backed up ${curPeriod} (saved previous)`);
+    else if (slotResult.archivedRollover) parts.push(`Rolled over to ${curPeriod} (archived ${slotResult.archivedRollover})`);
+    else parts.push(`Backed up ${curPeriod}`);
+    if (slotResult.configAction === 'written') parts.push('config updated');
+    if (archSummary.created > 0) parts.push(`${archSummary.created} archive${archSummary.created === 1 ? '' : 's'} created`);
+    if (archSummary.drifted > 0) parts.push(`${archSummary.drifted} archive${archSummary.drifted === 1 ? '' : 's'} out of sync`);
+
+    cloudBackupUI.busy = false;
+    cloudBackupUI.statusMsg = parts.join(' · ');
+    toast(slotResult.slotAction === 'skipped-unchanged' && slotResult.configAction !== 'written' ? 'Already up to date' : 'Cloud backup saved');
+    render();
+  } catch (err) {
+    cloudBackupUI.busy = false;
+    cloudBackupUI.statusMsg = '';
+    const fb = getSquadFirebase();
+    cloudBackupUI.errorMsg = fb?.mapFirestoreError ? fb.mapFirestoreError(err) : (err?.message || 'Cloud backup failed.');
+    render();
+  }
+}
+
+function cacheMetadataSummary(summary) {
+  if (!summary) return;
+  if (summary.backups && typeof summary.backups === 'object') {
+    cloudBackupState.cachedSlotMeta = {};
+    Object.entries(summary.backups).forEach(([slot, m]) => {
+      const s = summarizeBackupMeta(m);
+      if (s) cloudBackupState.cachedSlotMeta[slot] = s;
+    });
+    const latestUpd = Number(summary.backups.latest?.updatedAt) || 0;
+    if (latestUpd > (cloudBackupPrefs.lastCloudBackupAt || 0)) {
+      cloudBackupPrefs.lastCloudBackupAt = latestUpd;
+      saveCloudBackupPrefs();
+    }
+  }
+  if (summary.archives && typeof summary.archives === 'object') {
+    const nextArchives = {};
+    Object.entries(summary.archives).forEach(([p, m]) => {
+      const s = summarizeBackupMeta(m);
+      if (s) nextArchives[p] = s;
+    });
+    cloudBackupState.archiveMeta = nextArchives;
+  }
+  saveCloudBackupState();
+}
+
+function scheduleEmptyDataWipeGuard(user) {
+  if (!user?.uid) return;
+  ensureCloudBackupStateForUid(user.uid);
+  clearTimeout(cloudBackupUI.wipeGuard.timer);
+
+  if (getTotalLocalWorkoutCount() > 0) {
+    cloudBackupUI.wipeGuard.blocked = false;
+    cloudBackupUI.wipeGuard.checking = false;
+    cloudBackupUI.wipeGuard.summary = null;
+    if (cloudBackupState.cloudBackupCheckedForUid !== user.uid) {
+      cloudBackupState.cloudBackupCheckedForUid = user.uid;
+      saveCloudBackupState();
+    }
+    scheduleCloudBackupRolloverCheck('auth-ready');
+    if (cloudBackupState.pendingBackup && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      setTimeout(() => triggerCloudAutoBackup('offline-retry'), 1600);
+    }
+    return;
+  }
+
+  // Empty local history!
+  if (cloudBackupState.cloudBackupCheckedForUid === user.uid) {
+    cloudBackupUI.wipeGuard.blocked = false;
+    if (cloudBackupState.pendingBackup && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      setTimeout(() => triggerCloudAutoBackup('offline-retry'), 1600);
+    }
+    return;
+  }
+
+  // Block ALL auto-backups, auto-archiving, and offline retries until verified
+  cloudBackupUI.wipeGuard.blocked = true;
+  cloudBackupUI.wipeGuard.checking = true;
+  cloudBackupUI.wipeGuard.error = '';
+  cloudBackupUI.wipeGuard.timer = setTimeout(() => {
+    cloudBackupUI.wipeGuard.timer = null;
+    runEmptyDataWipeGuardCheck(user.uid, true);
+  }, 500);
+}
+
+async function runEmptyDataWipeGuardCheck(uid = squadAuth.user?.uid, openModalOnFound = true) {
+  const api = getCloudBackupAPI();
+  if (!api || !uid || !state) return;
+  ensureCloudBackupStateForUid(uid);
+
+  if (getTotalLocalWorkoutCount() > 0) {
+    cloudBackupUI.wipeGuard.blocked = false;
+    cloudBackupUI.wipeGuard.checking = false;
+    cloudBackupState.cloudBackupCheckedForUid = uid;
+    saveCloudBackupState();
+    return;
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    cloudBackupUI.wipeGuard.checking = false;
+    cloudBackupUI.wipeGuard.blocked = true;
+    cloudBackupUI.wipeGuard.error = 'Offline — auto-backup paused until cloud history can be checked.';
+    if (ui.tab === 'settings' && !ui.settingsSub) render();
+    return;
+  }
+
+  cloudBackupUI.wipeGuard.checking = true;
+  cloudBackupUI.wipeGuard.blocked = true;
+  cloudBackupUI.wipeGuard.error = '';
+  try {
+    const summary = await api.listBackupMetadata();
+    if (squadAuth.user?.uid !== uid) return;
+    cacheMetadataSummary(summary);
+    cloudBackupUI.wipeGuard.checking = false;
+    cloudBackupUI.wipeGuard.summary = summary;
+    cloudBackupUI.settingsMetaFetchedForUid = uid;
+
+    if (summary.hasAnyWorkoutData) {
+      cloudBackupUI.wipeGuard.blocked = true;
+      if (openModalOnFound && ui.modal !== 'detail') {
+        openDetailModal({ type: 'cloud-wipe-guard', confirmFresh: false });
+      } else if (ui.tab === 'settings' && !ui.settingsSub) {
+        render();
+      }
+    } else {
+      cloudBackupUI.wipeGuard.blocked = false;
+      cloudBackupState.cloudBackupCheckedForUid = uid;
+      saveCloudBackupState();
+      if (cloudBackupState.pendingBackup) {
+        triggerCloudAutoBackup('offline-retry');
+      }
+      if (ui.tab === 'settings' && !ui.settingsSub) render();
+    }
+  } catch (err) {
+    if (squadAuth.user?.uid !== uid) return;
+    cloudBackupUI.wipeGuard.checking = false;
+    cloudBackupUI.wipeGuard.blocked = true;
+    cloudBackupUI.wipeGuard.error = isNetworkBackupError(err)
+      ? 'Offline — auto-backup paused until cloud history can be checked.'
+      : (err?.message || 'Could not check cloud backups.');
+    if (ui.tab === 'settings' && !ui.settingsSub) render();
+  }
+}
+
+function mergeDateMapEntries(target, src) {
+  const out = target && typeof target === 'object' ? { ...target } : {};
+  if (!src || typeof src !== 'object') return out;
+  Object.entries(src).forEach(([k, v]) => { out[k] = v; });
+  return out;
+}
+
+function applyRestoredCloudConfig(cfgData) {
+  if (!cfgData || typeof cfgData !== 'object') return false;
+  if (Array.isArray(cfgData.sp)) state.sp = cfgData.sp;
+  if (Array.isArray(cfgData.ex)) state.ex = cfgData.ex;
+  if (cfgData.exNotes && typeof cfgData.exNotes === 'object') state.exNotes = cfgData.exNotes;
+  if (cfgData.unit === 'lbs' || cfgData.unit === 'kg') state.unit = cfgData.unit;
+  if (Number(cfgData.restSeconds) > 0) state.restSeconds = Number(cfgData.restSeconds);
+  if (typeof cfgData.keepAwake === 'boolean') state.keepAwake = cfgData.keepAwake;
+  if (cfgData.protein && typeof cfgData.protein === 'object') {
+    state.protein = state.protein || { target: 150, logs: {}, presets: DEFAULT_PROTEIN_PRESETS.map((p) => ({ ...p })) };
+    if (Number(cfgData.protein.target) > 0) state.protein.target = Number(cfgData.protein.target);
+    if (Array.isArray(cfgData.protein.presets)) state.protein.presets = cfgData.protein.presets;
+  }
+  if (cfgData.muscleTargets && typeof cfgData.muscleTargets === 'object') {
+    detailPrefs.muscleTargets = cfgData.muscleTargets;
+  }
+  if (Number(cfgData.weeklyGoal) >= 1) {
+    detailPrefs.weeklyGoal = Math.min(7, Math.max(1, Math.round(Number(cfgData.weeklyGoal))));
+  }
+  if (typeof cfgData.autoRestOnComplete === 'boolean') detailPrefs.autoRestOnComplete = cfgData.autoRestOnComplete;
+  if (typeof cfgData.restAlertEnabled === 'boolean') detailPrefs.restAlertEnabled = cfgData.restAlertEnabled;
+  if (typeof cfgData.compactPill === 'boolean') detailPrefs.compactPill = cfgData.compactPill;
+  if (typeof cfgData.hidePillOnScroll === 'boolean') detailPrefs.hidePillOnScroll = cfgData.hidePillOnScroll;
+  saveDetailPrefs();
+
+  if (cfgData.themeSettings && typeof cfgData.themeSettings === 'object' && cloudBackupPrefs.includeTheme) {
+    const ts = cfgData.themeSettings;
+    if (ts.mode === 'light' || ts.mode === 'dark') state.theme = ts.mode;
+    if (typeof ts.darkAccent === 'string') accentPrefs.dark = ts.darkAccent;
+    if (typeof ts.lightAccent === 'string') accentPrefs.light = ts.lightAccent;
+    if (typeof saveAccentPrefs === 'function') saveAccentPrefs();
+    applyAccentTheme(state.theme);
+    return true;
+  }
+  return false;
+}
+
+function replaceLocalPeriodData(periodKey, d) {
+  const api = getCloudBackupAPI();
+  const safePeriod = String(periodKey || '');
+  const src = d && typeof d === 'object' ? d : {};
+  const keepLogs = (state.logs || []).filter((l) => l && api.getHalfYearPeriod(l.d) !== safePeriod);
+  const newLogs = (Array.isArray(src.logs) ? src.logs : []).filter((l) => l && api.getHalfYearPeriod(l.d) === safePeriod);
+  state.logs = [...keepLogs, ...newLogs];
+
+  const keepBody = (state.bodyLogs || []).filter((b) => b && api.getHalfYearPeriod(b.d) !== safePeriod);
+  const newBody = (Array.isArray(src.bodyLogs) ? src.bodyLogs : []).filter((b) => b && api.getHalfYearPeriod(b.d) === safePeriod);
+  state.bodyLogs = [...keepBody, ...newBody].sort((a, b) => a.d.localeCompare(b.d));
+
+  const replaceDateMap = (existingMap, incomingMap) => {
+    const out = {};
+    Object.entries(existingMap || {}).forEach(([dt, val]) => {
+      if (api.getHalfYearPeriod(dt) !== safePeriod) out[dt] = val;
+    });
+    Object.entries(incomingMap || {}).forEach(([dt, val]) => {
+      if (api.getHalfYearPeriod(dt) === safePeriod) out[dt] = val;
+    });
+    return out;
+  };
+  state.sessions = replaceDateMap(state.sessions, src.sessions);
+  state.exOrder = replaceDateMap(state.exOrder, src.exOrder);
+  state.supersets = replaceDateMap(state.supersets, src.supersets);
+  state.hiddenEx = replaceDateMap(state.hiddenEx, src.hiddenEx);
+  state.swappedEx = replaceDateMap(state.swappedEx, src.swappedEx);
+  state.dayTags = replaceDateMap(state.dayTags, src.dayTags);
+  state.protein = state.protein || { target: 150, logs: {}, presets: DEFAULT_PROTEIN_PRESETS.map((p) => ({ ...p })) };
+  state.protein.logs = replaceDateMap(state.protein.logs, src.proteinLogs);
+}
+
+async function restoreFullHistoryFromCloud(fromSettings = false) {
+  const api = getCloudBackupAPI();
+  const uid = squadAuth.user?.uid;
+  if (!api || !uid || cloudBackupUI.wipeGuard.restoring) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    cloudBackupUI.wipeGuard.error = 'You are offline. Connect to restore from cloud.';
+    cloudBackupUI.errorMsg = cloudBackupUI.wipeGuard.error;
+    render();
+    return;
+  }
+  if (fromSettings && getTotalLocalWorkoutCount() > 0) {
+    if (!confirm('Restore full history from cloud? A local safety backup will be saved first before merging your archives and latest snapshot.')) {
+      return;
+    }
+  }
+
+  cloudBackupUI.wipeGuard.restoring = true;
+  cloudBackupUI.wipeGuard.error = '';
+  cloudBackupUI.errorMsg = '';
+  cloudBackupUI.statusMsg = 'Downloading & verifying cloud backup...';
+  render();
+  try {
+    const restored = await api.restoreFullCloudBackup(fromSettings ? null : (cloudBackupUI.wipeGuard.summary || null), 'latest');
+    if (squadAuth.user?.uid !== uid) return;
+
+    const badDoc = restored.periods.find((p) => !p.hashValid) || (restored.config && !restored.config.hashValid ? restored.config : null);
+    if (badDoc) {
+      throw new Error('Cloud backup integrity check failed (SHA-256 mismatch). Nothing was overwritten.');
+    }
+
+    // Mandatory local safety snapshot before mutating local state
+    await runAutoBackupNow(true);
+
+    const logMap = new Map();
+    const logTsMap = new Map();
+    const bodyMap = new Map();
+    let nextSessions = { ...(state.sessions || {}) };
+    let nextExOrder = { ...(state.exOrder || {}) };
+    let nextSupersets = { ...(state.supersets || {}) };
+    let nextHiddenEx = { ...(state.hiddenEx || {}) };
+    let nextSwappedEx = { ...(state.swappedEx || {}) };
+    let nextDayTags = { ...(state.dayTags || {}) };
+    let nextProteinLogs = { ...(state.protein?.logs || {}) };
+
+    restored.periods.forEach((p) => {
+      const d = p.data || {};
+      const docUpdatedAt = Number(p.meta?.updatedAt) || 0;
+      (Array.isArray(d.logs) ? d.logs : []).forEach((l) => {
+        if (!l?.d || !l?.ex) return;
+        const key = `${l.d}|${l.ex}`;
+        const ts = Number(l.updatedAt) || docUpdatedAt;
+        if (!logMap.has(key) || ts >= (logTsMap.get(key) || 0)) {
+          logMap.set(key, l);
+          logTsMap.set(key, ts);
+        }
+      });
+      (Array.isArray(d.bodyLogs) ? d.bodyLogs : []).forEach((b) => {
+        if (b?.d) bodyMap.set(b.d, b);
+      });
+      nextSessions = mergeDateMapEntries(nextSessions, d.sessions);
+      nextExOrder = mergeDateMapEntries(nextExOrder, d.exOrder);
+      nextSupersets = mergeDateMapEntries(nextSupersets, d.supersets);
+      nextHiddenEx = mergeDateMapEntries(nextHiddenEx, d.hiddenEx);
+      nextSwappedEx = mergeDateMapEntries(nextSwappedEx, d.swappedEx);
+      nextDayTags = mergeDateMapEntries(nextDayTags, d.dayTags);
+      nextProteinLogs = mergeDateMapEntries(nextProteinLogs, d.proteinLogs);
+
+      if (p.docType === 'archive' && p.meta?.hash) {
+        cloudBackupState.archiveHashes[p.periodKey] = String(p.meta.hash);
+        delete cloudBackupState.archiveDrift[p.periodKey];
+      }
+    });
+
+    (state.logs || []).forEach((l) => {
+      if (l?.d && l?.ex && !logMap.has(`${l.d}|${l.ex}`)) logMap.set(`${l.d}|${l.ex}`, l);
+    });
+    (state.bodyLogs || []).forEach((b) => {
+      if (b?.d && !bodyMap.has(b.d)) bodyMap.set(b.d, b);
+    });
+
+    state.logs = [...logMap.values()];
+    state.bodyLogs = [...bodyMap.values()].sort((a, b) => a.d.localeCompare(b.d));
+    state.sessions = nextSessions;
+    state.exOrder = nextExOrder;
+    state.supersets = nextSupersets;
+    state.hiddenEx = nextHiddenEx;
+    state.swappedEx = nextSwappedEx;
+    state.dayTags = nextDayTags;
+    state.protein = state.protein || { target: 150, logs: {}, presets: DEFAULT_PROTEIN_PRESETS.map((p) => ({ ...p })) };
+    state.protein.logs = nextProteinLogs;
+
+    if (restored.config?.data) {
+      applyRestoredCloudConfig(restored.config.data);
+    }
+
+    state = migrateState(state);
+    await DB.set(state);
+    cacheMetadataSummary(restored.metaSummary);
+    cloudBackupState.lastKnownTotalWorkouts = getTotalLocalWorkoutCount();
+    cloudBackupState.cloudBackupCheckedForUid = uid;
+    cloudBackupState.pendingBackup = false;
+    saveCloudBackupState();
+
+    cloudBackupUI.wipeGuard.restoring = false;
+    cloudBackupUI.wipeGuard.blocked = false;
+    cloudBackupUI.wipeGuard.summary = null;
+    cloudBackupUI.wipeGuard.error = '';
+    cloudBackupUI.statusMsg = `Restored ${getTotalLocalWorkoutCount()} workouts from cloud`;
+    if (squadAuth.groupCode) triggerSquadAutoSync('cloud-restore');
+    if (ui.modal === 'detail' && ui.detail?.type === 'cloud-wipe-guard') closeModalSmooth();
+    toast('Full history restored from cloud');
+    render();
+  } catch (err) {
+    cloudBackupUI.wipeGuard.restoring = false;
+    const fb = getSquadFirebase();
+    const msg = fb?.mapFirestoreError ? fb.mapFirestoreError(err) : (err?.message || 'Restore failed.');
+    cloudBackupUI.wipeGuard.error = msg;
+    cloudBackupUI.errorMsg = msg;
+    cloudBackupUI.statusMsg = '';
+    render();
+  }
+}
+
+function confirmStartFreshWithoutRestore() {
+  const uid = squadAuth.user?.uid;
+  if (!uid) return;
+  ensureCloudBackupStateForUid(uid);
+  cloudBackupState.cloudBackupCheckedForUid = uid;
+  cloudBackupState.lastKnownTotalWorkouts = getTotalLocalWorkoutCount();
+  saveCloudBackupState();
+  cloudBackupUI.wipeGuard.blocked = false;
+  cloudBackupUI.wipeGuard.summary = null;
+  cloudBackupUI.wipeGuard.error = '';
+  cloudBackupUI.statusMsg = 'Starting fresh — auto-backups unlocked';
+  closeModalSmooth();
+  toast('Auto-backups unlocked');
+  render();
+}
+
+async function refreshCloudBackupMetadataOnOpen() {
+  const api = getCloudBackupAPI();
+  const uid = squadAuth.user?.uid;
+  if (!api || !uid) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (cloudBackupUI.settingsMetaInFlight || cloudBackupUI.settingsMetaFetchedForUid === uid) return;
+  ensureCloudBackupStateForUid(uid);
+  cloudBackupUI.settingsMetaInFlight = true;
+  try {
+    const summary = await api.listBackupMetadata();
+    if (squadAuth.user?.uid !== uid) return;
+    cacheMetadataSummary(summary);
+    cloudBackupUI.settingsMetaFetchedForUid = uid;
+    if (getTotalLocalWorkoutCount() === 0 && cloudBackupState.cloudBackupCheckedForUid !== uid && summary.hasAnyWorkoutData) {
+      cloudBackupUI.wipeGuard.blocked = true;
+      cloudBackupUI.wipeGuard.summary = summary;
+    }
+    if (ui.tab === 'settings' && !ui.settingsSub) render();
+  } catch {
+    // Keep cached metadata silently
+  } finally {
+    cloudBackupUI.settingsMetaInFlight = false;
+  }
+}
+
+function scheduleCloudCatchupSync(reason = 'catchup', dateStr = null) {
+  const uid = squadAuth.user?.uid;
+  if (!uid || !getCloudBackupAPI()) return;
+  if (dateStr) {
+    const api = getCloudBackupAPI();
+    const p = api.getHalfYearPeriod(dateStr);
+    if (p && p < api.getCurrentHalfYearPeriod()) return; // Past periods use drift badge, never silent overwrite
+  }
+  if (isWipeGuardBlocking(uid)) return;
+  clearTimeout(cloudBackupUI.catchupTimer);
+  cloudBackupUI.catchupTimer = setTimeout(() => {
+    cloudBackupUI.catchupTimer = null;
+    triggerCloudAutoBackup('catchup', { source: reason });
+  }, 2000);
+}
+
+// Fire-and-forget automatic backup obeying triggerMode, wipe guard, and offline retry
+async function triggerCloudAutoBackup(reason = 'finish-workout', opts = {}) {
+  const api = getCloudBackupAPI();
+  const uid = squadAuth.user?.uid;
+  if (!api || !uid || !state) return;
+  if (!cloudBackupPrefs.autoEnabled && reason !== 'offline-retry') return;
+
+  const mode = VALID_TRIGGER_MODES.has(cloudBackupPrefs.triggerMode) ? cloudBackupPrefs.triggerMode : 'both';
+  if (reason === 'start-workout' && mode === 'finish') return;
+  if (reason === 'finish-workout' && mode === 'start') return;
+
+  ensureCloudBackupStateForUid(uid);
+  // Empty-data wipe guard: never overwrite cloud data while unresolved
+  if (isWipeGuardBlocking(uid)) return;
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    cloudBackupState.pendingBackup = true;
+    saveCloudBackupState();
+    return;
+  }
+
+  if (cloudBackupUI.autoInFlight || cloudBackupUI.busy) {
+    cloudBackupUI.autoFollowup = { reason, opts };
+    return;
+  }
+
+  cloudBackupUI.autoInFlight = true;
+  try {
+    const now = Date.now();
+    const curPeriod = api.getCurrentHalfYearPeriod(new Date(now));
+    const periodSpec = buildCloudPeriodPayload(curPeriod, {
+      docType: 'slot',
+      excludeActiveDraft: true,
+      activeSessionId: opts.activeSessionId || null
+    });
+    const configSpec = buildCloudConfigPayload();
+    const slotResult = await api.runSmartBackup({
+      currentPeriodKey: curPeriod,
+      periodSpec,
+      configSpec,
+      now,
+      ensureClosedArchive: async (oldPeriodKey) => {
+        const localOld = buildCloudPeriodPayload(oldPeriodKey, { docType: 'archive', excludeActiveDraft: false });
+        if (localOld.workoutCount > 0 || localOld.dataObj.bodyLogs.length > 0) {
+          const saved = await api.saveArchivePeriod(oldPeriodKey, { ...localOld, docType: 'archive', createdAt: now, updatedAt: now });
+          cloudBackupState.archiveHashes[oldPeriodKey] = saved.hash;
+          delete cloudBackupState.archiveDrift[oldPeriodKey];
+          cloudBackupState.archiveMeta[oldPeriodKey] = summarizeBackupMeta(saved);
+          saveCloudBackupState();
+          return true;
+        }
+        return false;
+      }
+    });
+    if (squadAuth.user?.uid !== uid) return;
+
+    if (slotResult.latestMeta) {
+      cloudBackupState.cachedSlotMeta.latest = summarizeBackupMeta(slotResult.latestMeta);
+    }
+    if (slotResult.configMeta) {
+      cloudBackupState.cachedSlotMeta.config = summarizeBackupMeta(slotResult.configMeta);
+    }
+    cloudBackupState.pendingBackup = false;
+    cloudBackupState.lastKnownTotalWorkouts = Math.max(cloudBackupState.lastKnownTotalWorkouts || 0, getTotalLocalWorkoutCount());
+    saveCloudBackupState();
+    cloudBackupPrefs.lastCloudBackupAt = now;
+    cloudBackupPrefs.lastPeriodKey = curPeriod;
+    saveCloudBackupPrefs();
+    if (ui.tab === 'settings' && !ui.settingsSub) render();
+  } catch (err) {
+    if (squadAuth.user?.uid !== uid) return;
+    if (isNetworkBackupError(err)) {
+      cloudBackupState.pendingBackup = true;
+      saveCloudBackupState();
+    }
+  } finally {
+    cloudBackupUI.autoInFlight = false;
+    if (cloudBackupUI.autoFollowup && squadAuth.user?.uid === uid) {
+      const next = cloudBackupUI.autoFollowup;
+      cloudBackupUI.autoFollowup = null;
+      triggerCloudAutoBackup(next.reason, next.opts);
+    }
+  }
+}
+
+function initCloudBackupLifecycle() {
+  window.addEventListener('online', () => {
+    const uid = squadAuth.user?.uid;
+    if (!uid) return;
+    if (isWipeGuardBlocking(uid) && getTotalLocalWorkoutCount() === 0) {
+      runEmptyDataWipeGuardCheck(uid, true);
+      return;
+    }
+    if (cloudBackupState.pendingBackup) {
+      triggerCloudAutoBackup('offline-retry');
+    }
+    if (cloudBackupUI.rolloverDoneForUid !== uid) {
+      scheduleCloudBackupRolloverCheck('reconnect');
+    }
+  });
+}
+
+function renderCloudWipeGuardSheet(d) {
+  const summary = cloudBackupUI.wipeGuard.summary || {};
+  const total = Math.max(0, Math.round(Number(summary.totalCloudWorkouts) || 0));
+  const lastDate = summary.lastWorkoutDate || '—';
+  const archiveCount = Math.max(0, Math.round(Number(summary.archiveCount) || 0));
+  const restoring = Boolean(cloudBackupUI.wipeGuard.restoring);
+  const errHtml = cloudBackupUI.wipeGuard.error
+    ? `<div class="squad-alert is-error" role="alert" style="margin-top:8px">${esc(cloudBackupUI.wipeGuard.error)}</div>`
+    : '';
+
+  if (d?.confirmFresh) {
+    const body = `
+      <div class="detail-section">
+        <p style="margin:0 0 12px">Start fresh on this device? Automatic backups will unlock and back up your new workouts going forward. Existing closed half-year archives remain safe in Firestore until you explicitly rewrite them.</p>
+        ${errHtml}
+        <div class="cb-modal-actions">
+          <button type="button" class="ghost" data-action="cb-wipe-cancel-fresh" ${restoring ? 'disabled' : ''}>Go Back</button>
+          <button type="button" class="danger" data-action="cb-wipe-confirm-fresh" ${restoring ? 'disabled' : ''}>Confirm Start Fresh</button>
+        </div>
+      </div>
+    `;
+    return renderDetailModalShell('Confirm Start Fresh', 'Unlocks automatic cloud backups', body);
+  }
+
+  const body = `
+    <div class="detail-section">
+      <p class="muted" style="margin:0 0 12px">Your device has no local workouts yet, but we found an existing IronLog cloud backup. Automatic backups are paused so nothing is overwritten.</p>
+      <div class="cb-wipe-stats">
+        <div class="cb-wipe-stat">
+          <div class="cb-wipe-stat-label">Cloud Workouts</div>
+          <div class="cb-wipe-stat-val num">${esc(total)}</div>
+        </div>
+        <div class="cb-wipe-stat">
+          <div class="cb-wipe-stat-label">Last Workout</div>
+          <div class="cb-wipe-stat-val num">${esc(lastDate)}</div>
+        </div>
+        <div class="cb-wipe-stat">
+          <div class="cb-wipe-stat-label">Archives</div>
+          <div class="cb-wipe-stat-val num">${esc(archiveCount)}</div>
+        </div>
+      </div>
+      ${errHtml}
+      <div class="cb-modal-actions is-stacked" style="margin-top:14px">
+        <button type="button" class="primary" data-action="cb-wipe-restore" ${restoring ? 'disabled' : ''}>${restoring ? 'Restoring Full History...' : 'Restore Full History'}</button>
+        <button type="button" class="ghost" data-action="cb-wipe-start-fresh" ${restoring ? 'disabled' : ''}>Start Fresh Instead</button>
+      </div>
+    </div>
+  `;
+  return renderDetailModalShell('Restore from Cloud?', `${total} workout${total === 1 ? '' : 's'} found in your account`, body);
+}
+
+async function downloadCloudSnapshotJson(kind, id) {
+  const api = getCloudBackupAPI();
+  if (!api || !squadAuth.user || !ui.detail) return;
+  ui.detail.busy = true;
+  ui.detail.error = '';
+  render();
+  try {
+    const loaded = kind === 'archive' ? await api.loadArchivePeriod(id) : await api.loadBackupSlot(id);
+    if (!loaded) throw new Error('Snapshot not found in cloud.');
+    if (!loaded.hashValid) throw new Error('Snapshot integrity check failed (SHA-256 mismatch).');
+    const d = loaded.data || {};
+    const exportObj = {
+      ...state,
+      logs: Array.isArray(d.logs) ? d.logs : [],
+      bodyLogs: Array.isArray(d.bodyLogs) ? d.bodyLogs : [],
+      sessions: d.sessions && typeof d.sessions === 'object' ? d.sessions : {},
+      exOrder: d.exOrder && typeof d.exOrder === 'object' ? d.exOrder : {},
+      supersets: d.supersets && typeof d.supersets === 'object' ? d.supersets : {},
+      hiddenEx: d.hiddenEx && typeof d.hiddenEx === 'object' ? d.hiddenEx : {},
+      swappedEx: d.swappedEx && typeof d.swappedEx === 'object' ? d.swappedEx : {},
+      dayTags: d.dayTags && typeof d.dayTags === 'object' ? d.dayTags : {},
+      protein: {
+        target: Number(state?.protein?.target) || 150,
+        presets: Array.isArray(state?.protein?.presets) ? state.protein.presets : [],
+        logs: d.proteinLogs && typeof d.proteinLogs === 'object' ? d.proteinLogs : {}
+      }
+    };
+    const fname = `ironlog-${kind === 'archive' ? 'archive' : 'slot'}-${id}-${d.periodKey || id}.json`;
+    const ok = await exportFile(JSON.stringify(exportObj, null, 2), fname, 'application/json');
+    if (ui.detail) ui.detail.busy = false;
+    if (ok) toast('Snapshot JSON ready');
+    render();
+  } catch (err) {
+    if (ui.detail) {
+      ui.detail.busy = false;
+      ui.detail.error = err?.message || 'Could not download snapshot.';
+    }
+    render();
+  }
+}
+
+async function restoreCloudSnapshot(kind, id, restoreConfig = false) {
+  const api = getCloudBackupAPI();
+  const uid = squadAuth.user?.uid;
+  if (!api || !uid || !ui.detail) return;
+  ui.detail.busy = true;
+  ui.detail.error = '';
+  render();
+  try {
+    const loaded = kind === 'archive' ? await api.loadArchivePeriod(id) : await api.loadBackupSlot(id);
+    if (!loaded) throw new Error('Snapshot not found in cloud.');
+    if (!loaded.hashValid) throw new Error('Snapshot integrity check failed (SHA-256 mismatch).');
+
+    const periodKey = String(loaded.meta?.periodKey || loaded.data?.periodKey || id);
+    if (!api.isValidPeriodKey(periodKey)) throw new Error('Invalid snapshot period key.');
+
+    // Mandatory local safety snapshot before mutating local state
+    await runAutoBackupNow(true);
+
+    replaceLocalPeriodData(periodKey, loaded.data);
+
+    if (kind === 'slot' && restoreConfig) {
+      const cfgLoaded = await api.loadBackupSlot('config');
+      if (cfgLoaded && cfgLoaded.hashValid && cfgLoaded.data) {
+        applyRestoredCloudConfig(cfgLoaded.data);
+      }
+    }
+
+    state = migrateState(state);
+    await DB.set(state);
+    if (kind === 'archive' && loaded.meta?.hash) {
+      cloudBackupState.archiveHashes[periodKey] = String(loaded.meta.hash);
+      delete cloudBackupState.archiveDrift[periodKey];
+    }
+    cloudBackupState.lastKnownTotalWorkouts = getTotalLocalWorkoutCount();
+    cloudBackupState.cloudBackupCheckedForUid = uid;
+    cloudBackupState.pendingBackup = false;
+    saveCloudBackupState();
+
+    if (squadAuth.groupCode) triggerSquadAutoSync('cloud-restore');
+    cloudBackupUI.statusMsg = `Restored ${periodKey} from ${kind === 'archive' ? 'archive' : id}`;
+    closeModalSmooth();
+    toast(`Restored ${periodKey}`);
+    render();
+  } catch (err) {
+    if (ui.detail) {
+      ui.detail.busy = false;
+      const fb = getSquadFirebase();
+      ui.detail.error = fb?.mapFirestoreError ? fb.mapFirestoreError(err) : (err?.message || 'Restore failed.');
+    }
+    render();
+  }
+}
+
+async function deleteCloudSnapshot(kind, id) {
+  const api = getCloudBackupAPI();
+  const uid = squadAuth.user?.uid;
+  if (!api || !uid || !ui.detail) return;
+  ui.detail.busy = true;
+  ui.detail.error = '';
+  render();
+  try {
+    if (kind === 'archive') {
+      await api.deleteArchivePeriod(id);
+      delete cloudBackupState.archiveMeta[id];
+      delete cloudBackupState.archiveHashes[id];
+      delete cloudBackupState.archiveDrift[id];
+    } else {
+      await api.deleteBackupSlot(id);
+      delete cloudBackupState.cachedSlotMeta[id];
+    }
+    saveCloudBackupState();
+    cloudBackupUI.statusMsg = `Deleted ${kind === 'archive' ? `archive ${id}` : `${id} snapshot`}`;
+    closeModalSmooth();
+    toast('Snapshot deleted');
+    render();
+  } catch (err) {
+    if (ui.detail) {
+      ui.detail.busy = false;
+      const fb = getSquadFirebase();
+      ui.detail.error = fb?.mapFirestoreError ? fb.mapFirestoreError(err) : (err?.message || 'Delete failed.');
+    }
+    render();
+  }
+}
+
+function getCloudSnapshotDisplayMeta(kind, id) {
+  if (kind === 'archive') return cloudBackupState.archiveMeta?.[id] || null;
+  return cloudBackupState.cachedSlotMeta?.[id] || null;
+}
+
+function getCloudSlotLabel(id) {
+  if (id === 'latest') return 'Latest';
+  if (id === 'previous') return 'Previous';
+  if (id === 'anchor') return 'Weekly Anchor';
+  return id;
+}
+
+function renderCloudSnapshotSheet(d) {
+  const kind = d.kind === 'archive' ? 'archive' : 'slot';
+  const id = String(d.id || '');
+  const meta = getCloudSnapshotDisplayMeta(kind, id) || {};
+  const label = kind === 'archive' ? `Archive ${id}` : `${getCloudSlotLabel(id)} Snapshot`;
+  const periodKey = kind === 'archive' ? id : (meta.periodKey || '—');
+  const busy = Boolean(d.busy);
+  const encLabel = meta.encoding === 'gzip-base64' ? 'gzip' : 'json';
+  const sizeStr = formatCloudBytes(meta.byteSize || 0);
+  const rawStr = formatCloudBytes(meta.rawByteSize || 0);
+  const subtitle = `${periodKey} · ${formatCloudDateTime(meta.createdAt || meta.updatedAt)}`;
+  const errHtml = d.error ? `<div class="squad-alert is-error" role="alert" style="margin-top:8px">${esc(d.error)}</div>` : '';
+
+  if (d.confirmMode === 'restore') {
+    const body = `
+      <div class="detail-section">
+        <p style="margin:0 0 10px">Replace local workouts in <b>${esc(periodKey)}</b> with this snapshot? Other half-year periods stay untouched, and a local safety backup is saved first.</p>
+        ${kind === 'slot' ? `
+          <div class="cb-toggle-row" style="margin-bottom:12px">
+            <div>
+              <div class="cb-toggle-title">Also restore cloud config</div>
+              <div class="muted" style="font-size:12px">Splits, exercises &amp; goals${cloudBackupPrefs.includeTheme ? ' + theme' : ''}</div>
+            </div>
+            <button type="button" class="sm fixed ${d.restoreConfig ? 'active' : 'ghost'}" data-action="cb-snap-toggle-cfg" aria-pressed="${Boolean(d.restoreConfig)}">${d.restoreConfig ? 'ON' : 'OFF'}</button>
+          </div>
+        ` : ''}
+        ${errHtml}
+        <div class="cb-modal-actions">
+          <button type="button" class="ghost" data-action="cb-snap-cancel" ${busy ? 'disabled' : ''}>Cancel</button>
+          <button type="button" class="primary" data-action="cb-snap-restore-confirm" ${busy ? 'disabled' : ''}>${busy ? 'Restoring...' : 'Confirm Restore'}</button>
+        </div>
+      </div>
+    `;
+    return renderDetailModalShell(`Restore ${label}`, subtitle, body);
+  }
+
+  if (d.confirmMode === 'delete') {
+    const body = `
+      <div class="detail-section">
+        <p style="margin:0 0 12px">Permanently delete <b>${esc(label)}</b> and any stored chunks from Firestore? Local workouts on this device are not affected.</p>
+        ${errHtml}
+        <div class="cb-modal-actions">
+          <button type="button" class="ghost" data-action="cb-snap-cancel" ${busy ? 'disabled' : ''}>Cancel</button>
+          <button type="button" class="danger" data-action="cb-snap-delete-confirm" ${busy ? 'disabled' : ''}>${busy ? 'Deleting...' : 'Confirm Delete'}</button>
+        </div>
+      </div>
+    `;
+    return renderDetailModalShell(`Delete ${label}`, subtitle, body);
+  }
+
+  const body = `
+    <div class="detail-section">
+      <div class="cb-snap-grid">
+        <div class="cb-wipe-stat">
+          <div class="cb-wipe-stat-label">Workouts</div>
+          <div class="cb-wipe-stat-val num">${esc(meta.workoutCount || 0)}</div>
+        </div>
+        <div class="cb-wipe-stat">
+          <div class="cb-wipe-stat-label">Exercises</div>
+          <div class="cb-wipe-stat-val num">${esc(meta.prCount || 0)}</div>
+        </div>
+        <div class="cb-wipe-stat">
+          <div class="cb-wipe-stat-label">Last Logged</div>
+          <div class="cb-wipe-stat-val num" style="font-size:13px">${esc(meta.lastWorkoutDate || '—')}</div>
+        </div>
+        <div class="cb-wipe-stat">
+          <div class="cb-wipe-stat-label">Encoding</div>
+          <div class="cb-wipe-stat-val">${esc(encLabel)}${meta.chunked ? ` · ${meta.chunkCount}c` : ''}</div>
+        </div>
+        <div class="cb-wipe-stat">
+          <div class="cb-wipe-stat-label">Compressed</div>
+          <div class="cb-wipe-stat-val num">${esc(sizeStr)}</div>
+        </div>
+        <div class="cb-wipe-stat">
+          <div class="cb-wipe-stat-label">Raw Size</div>
+          <div class="cb-wipe-stat-val num">${esc(rawStr)}</div>
+        </div>
+      </div>
+      ${errHtml}
+      <div class="cb-modal-actions is-stacked" style="margin-top:14px">
+        <button type="button" class="primary" data-action="cb-snap-restore-ask" ${busy ? 'disabled' : ''}>Restore ${esc(periodKey)}</button>
+        <button type="button" class="tonal" data-action="cb-snap-download" ${busy ? 'disabled' : ''}>${busy ? 'Preparing...' : 'Download JSON'}</button>
+        <button type="button" class="danger" data-action="cb-snap-delete-ask" ${busy ? 'disabled' : ''}>Delete Snapshot</button>
+      </div>
+    </div>
+  `;
+  return renderDetailModalShell(label, subtitle, body);
+}
+
+function viewSettingsCloudBackupCard() {
+  const api = getCloudBackupAPI();
+  const curPeriod = api ? api.getCurrentHalfYearPeriod() : '';
+  const signedIn = Boolean(squadAuth.user);
+  const email = squadAuth.user?.email || '';
+  const triggerMode = VALID_TRIGGER_MODES.has(cloudBackupPrefs.triggerMode) ? cloudBackupPrefs.triggerMode : 'both';
+  const wipeBlocked = signedIn && isWipeGuardBlocking(squadAuth.user.uid);
+  const isSyncing = cloudBackupUI.busy || cloudBackupUI.autoInFlight || Boolean(cloudBackupUI.rewritingPeriod) || cloudBackupUI.wipeGuard.checking || cloudBackupUI.wipeGuard.restoring;
+  const totalUsedStr = formatCloudBytes(getTotalCloudBytesUsed());
+  const lastStr = formatCloudDateTime(cloudBackupPrefs.lastCloudBackupAt);
+
+  let statusLabel = 'Synced';
+  let statusCls = 'is-synced';
+  if (isSyncing) { statusLabel = 'Syncing...'; statusCls = ''; }
+  else if (wipeBlocked) { statusLabel = 'Backup Paused — Restore Pending'; statusCls = 'is-drift'; }
+  else if (cloudBackupState.pendingBackup) { statusLabel = 'Pending Retry'; statusCls = 'is-drift'; }
+
+  const slotRows = signedIn ? ['latest', 'previous', 'anchor'].map((slot) => {
+    const meta = cloudBackupState.cachedSlotMeta?.[slot] || null;
+    const label = getCloudSlotLabel(slot);
+    if (!meta) {
+      return `
+        <div class="cb-archive-row is-empty">
+          <div class="cb-archive-info">
+            <div class="cb-archive-period">${esc(label)}</div>
+            <div class="muted" style="font-size:11.5px">Empty</div>
+          </div>
+        </div>
+      `;
+    }
+    const wc = `${meta.workoutCount} workout${meta.workoutCount === 1 ? '' : 's'}`;
+    return `
+      <button type="button" class="cb-archive-row is-tappable" data-action="cb-open-snapshot" data-kind="slot" data-id="${esc(slot)}">
+        <div class="cb-archive-info">
+          <div class="cb-archive-head">
+            <span class="cb-archive-period">${esc(label)}</span>
+            <span class="muted num" style="font-size:11.5px">${esc(formatCloudDateTime(meta.createdAt || meta.updatedAt))}</span>
+          </div>
+          <div class="muted num" style="font-size:11.5px">${esc(wc)} · ${esc(formatCloudBytes(meta.byteSize))}</div>
+        </div>
+        <span class="drill-hint" aria-hidden="true">›</span>
+      </button>
+    `;
+  }).join('') : '';
+
+  const closedPeriods = signedIn && api ? getAllClosedPeriods(curPeriod, true).reverse() : [];
+  const archiveRows = closedPeriods.map((p) => {
+    const hasLocal = buildCloudPeriodPayload(p, { docType: 'archive', excludeActiveDraft: false });
+    const meta = cloudBackupState.archiveMeta?.[p] || null;
+    const isSynced = Boolean(cloudBackupState.archiveHashes?.[p] || meta);
+    const isDrift = Boolean(cloudBackupState.archiveDrift?.[p]);
+    const isRewriting = cloudBackupUI.rewritingPeriod === p;
+    const countLabel = `${hasLocal.workoutCount} workout${hasLocal.workoutCount === 1 ? '' : 's'}`;
+    const sizePart = meta?.byteSize ? ` · ${formatCloudBytes(meta.byteSize)}` : '';
+    const badgeHtml = isDrift
+      ? `<span class="cb-archive-badge is-drift">Out of sync</span>`
+      : isSynced
+        ? `<span class="cb-archive-badge is-synced">Synced</span>`
+        : `<span class="cb-archive-badge">Pending</span>`;
+    return `
+      <div class="cb-archive-row-wrap">
+        <button type="button" class="cb-archive-row is-tappable" data-action="cb-open-snapshot" data-kind="archive" data-id="${esc(p)}" ${!meta ? 'disabled' : ''}>
+          <div class="cb-archive-info">
+            <div class="cb-archive-head">
+              <span class="cb-archive-period num">${esc(p)}</span>
+              ${badgeHtml}
+            </div>
+            <div class="muted num" style="font-size:11.5px">${esc(countLabel + sizePart)}</div>
+          </div>
+          ${meta ? '<span class="drill-hint" aria-hidden="true">›</span>' : ''}
+        </button>
+        ${isDrift ? `<button type="button" class="tonal sm fixed" data-action="cb-rewrite-archive" data-period="${esc(p)}" ${cloudBackupUI.busy || cloudBackupUI.rewritingPeriod ? 'disabled' : ''}>${isRewriting ? 'Saving...' : 'Rewrite'}</button>` : ''}
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <div class="card cloud-backup-card">
+      <div class="row" style="align-items:flex-start;margin-bottom:8px;gap:8px">
+        <div style="min-width:0">
+          <div class="cb-card-head">
+            <b>Cloud Backup</b>
+            ${signedIn ? `<span class="cb-archive-badge ${statusCls}">${esc(statusLabel)}</span>` : ''}
+          </div>
+          ${signedIn
+            ? `<div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(email)}</div>
+               <div class="muted num" style="font-size:11.5px">Last: ${esc(lastStr)} · ${esc(totalUsedStr)} used</div>`
+            : `<div class="muted">Compressed half-year backups via Firebase</div>`
+          }
+        </div>
+      </div>
+      ${signedIn ? `
+        ${wipeBlocked ? `
+          <div class="cb-wipe-banner">
+            <div style="min-width:0">
+              <div class="cb-toggle-title">Restore pending</div>
+              <div class="muted" style="font-size:12px">${esc(cloudBackupUI.wipeGuard.error || 'Verify existing cloud history before overwriting.')}</div>
+            </div>
+            <button type="button" class="tonal sm fixed" data-action="cb-check-cloud" ${cloudBackupUI.wipeGuard.checking ? 'disabled' : ''}>${cloudBackupUI.wipeGuard.checking ? 'Checking...' : 'Check Cloud'}</button>
+          </div>
+        ` : ''}
+        <div class="cb-toggle-row" style="margin-bottom:8px">
+          <div>
+            <div class="cb-toggle-title">Auto-Backup</div>
+            <div class="muted" style="font-size:12px">Fire-and-forget background cloud saves</div>
+          </div>
+          <button type="button" class="sm fixed ${cloudBackupPrefs.autoEnabled ? 'active' : 'ghost'}" data-action="cb-toggle-auto" aria-pressed="${cloudBackupPrefs.autoEnabled}">${cloudBackupPrefs.autoEnabled ? 'ON' : 'OFF'}</button>
+        </div>
+        <div class="cb-trigger-section">
+          <div class="cb-toggle-title" style="margin-bottom:6px">Backup Trigger</div>
+          <div class="dm-tabs" role="group" aria-label="Auto-backup trigger mode">
+            <button type="button" class="dm-tab-btn ${triggerMode === 'both' ? 'active' : ''}" data-action="cb-trigger-mode" data-mode="both" aria-pressed="${triggerMode === 'both'}">Both</button>
+            <button type="button" class="dm-tab-btn ${triggerMode === 'finish' ? 'active' : ''}" data-action="cb-trigger-mode" data-mode="finish" aria-pressed="${triggerMode === 'finish'}">After Finish</button>
+            <button type="button" class="dm-tab-btn ${triggerMode === 'start' ? 'active' : ''}" data-action="cb-trigger-mode" data-mode="start" aria-pressed="${triggerMode === 'start'}">On New Workout</button>
+          </div>
+        </div>
+        <div class="cb-toggle-row">
+          <div>
+            <div class="cb-toggle-title">Include theme &amp; accent colors</div>
+            <div class="muted" style="font-size:12px">Off by default so other devices keep their own look</div>
+          </div>
+          <button type="button" class="sm fixed ${cloudBackupPrefs.includeTheme ? 'active' : 'ghost'}" data-action="cb-toggle-theme" aria-pressed="${cloudBackupPrefs.includeTheme}">${cloudBackupPrefs.includeTheme ? 'ON' : 'OFF'}</button>
+        </div>
+        <div class="cb-modal-actions" style="margin-top:10px">
+          <button type="button" class="tonal sm" data-action="cb-backup-now" ${cloudBackupUI.busy || cloudBackupUI.rewritingPeriod || wipeBlocked ? 'disabled' : ''}>${cloudBackupUI.busy ? 'Saving...' : 'Backup Now'}</button>
+          <button type="button" class="primary sm" data-action="cb-restore-full" ${cloudBackupUI.wipeGuard.restoring || cloudBackupUI.busy || !hasAnyCachedCloudBackup() ? 'disabled' : ''}>${cloudBackupUI.wipeGuard.restoring ? 'Restoring...' : 'Restore Full History'}</button>
+        </div>
+        <div class="cb-archives-section">
+          <div class="cb-archives-title">Active Rolling Slots (Current: ${esc(curPeriod || '—')})</div>
+          ${slotRows}
+        </div>
+        ${archiveRows ? `
+          <div class="cb-archives-section">
+            <div class="cb-archives-title">6-Month Archives</div>
+            ${archiveRows}
+          </div>
+        ` : ''}
+        ${cloudBackupUI.statusMsg ? `<div class="squad-alert is-notice" role="status" style="margin-top:8px">${esc(cloudBackupUI.statusMsg)}</div>` : ''}
+        ${cloudBackupUI.errorMsg ? `<div class="squad-alert is-error" role="alert" style="margin-top:8px">${esc(cloudBackupUI.errorMsg)}</div>` : ''}
+      ` : `
+        <p class="muted" style="margin-bottom:10px">Cloud backup uses your Squad account to store compressed half-year snapshots and config in Firestore. Local tracking always works offline.</p>
+        <button type="button" class="tonal sm" data-action="cb-go-squad" style="width:100%">Go to Squad Sign In</button>
+      `}
+    </div>
+  `;
+}
+
 function viewSettings() {
   if (ui.settingsSub === 'splits') {
     return `<div class="settings-view">${viewSplits()}</div>`;
@@ -4844,17 +6377,7 @@ function viewSettings() {
         <input id="file-csv-import" type="file" accept=".csv,text/csv" hidden>
       </div>
 
-      <div class="card">
-        <div style="margin-bottom:8px">
-          <b>Optional Cloud Sync</b>
-          <div class="muted">Sync JSON backup to a Firebase RTDB URL (e.g. <code>https://.../ironlog.json</code>)</div>
-        </div>
-        <input id="cloud-url" type="url" placeholder="https://your-project.firebaseio.com/ironlog.json" value="${esc(state.cloudSync?.url || '')}" style="margin-bottom:8px">
-        <div class="cloud-grid" style="margin-top:0">
-          <button class="tonal sm" data-action="cloud-push">Push to Cloud</button>
-          <button class="tonal sm" data-action="cloud-pull">Pull from Cloud</button>
-        </div>
-      </div>
+      ${viewSettingsCloudBackupCard()}
     </div>
   `;
 }
@@ -5788,6 +7311,8 @@ function renderActiveDetailModal() {
   if (d.type === 'hero-sets') return renderHeroSetManagerSheet(d);
   if (d.type === 'squad-settings') return renderSquadSettingsSheet();
   if (d.type === 'squad-friend') return renderSquadFriendSheet(d);
+  if (d.type === 'cloud-wipe-guard') return renderCloudWipeGuardSheet(d);
+  if (d.type === 'cloud-snapshot') return renderCloudSnapshotSheet(d);
 
   // A) WEEK STREAK CARD
   if (d.type === 'streak') {
@@ -7310,8 +8835,19 @@ document.addEventListener('click', async (e) => {
   }
   if (action === 'start-workout') {
     haptic(12);
+    if (isWipeGuardBlocking()) {
+      ensureSessionStarted(ui.activeDate);
+      await save();
+      if (cloudBackupUI.wipeGuard.summary?.hasAnyWorkoutData) {
+        openDetailModal({ type: 'cloud-wipe-guard', confirmFresh: false });
+      } else {
+        toast('Auto-backup paused until cloud check finishes');
+      }
+      return;
+    }
     ensureSessionStarted(ui.activeDate);
     await save();
+    triggerCloudAutoBackup('start-workout', { activeSessionId: ui.activeDate });
     return;
   }
   if (action === 'reset-workout') {
@@ -7334,6 +8870,8 @@ document.addEventListener('click', async (e) => {
     squadAuth.editingHistoryDate = null;
     squadAuth.editingHistorySnapshot = '';
     triggerSquadAutoSync('finish-workout');
+    markCloudArchiveDriftForDate(ui.activeDate);
+    triggerCloudAutoBackup('finish-workout');
     return;
   }
   if (action === 'open-summary') {
@@ -7459,6 +8997,7 @@ document.addEventListener('click', async (e) => {
     haptic([12, 30, 16]);
     toast(`Saved split "${name}"`);
     await save();
+    scheduleCloudCatchupSync('save-split');
     return;
   }
   if (action === 'hero-toggle-dup') {
@@ -7936,6 +9475,7 @@ document.addEventListener('click', async (e) => {
     closeModalSmooth();
     await DB.set(state);
     scheduleAutoBackup();
+    markCloudArchiveDriftForDate(date);
     return;
   }
   if (action === 'toggle-done') {
@@ -8201,6 +9741,7 @@ document.addEventListener('click', async (e) => {
     closeModalSmooth();
     await DB.set(state);
     scheduleAutoBackup();
+    markCloudArchiveDriftForDate(ui.activeDate);
     return;
   }
   if (action === 'open-new-ex') {
@@ -8255,6 +9796,7 @@ document.addEventListener('click', async (e) => {
       haptic([12, 20]);
       toast(`Deleted ${name}`);
       await save();
+      scheduleCloudCatchupSync('del-ex');
     });
     return;
   }
@@ -8313,6 +9855,7 @@ document.addEventListener('click', async (e) => {
     ui.editExIdx = null;
     ui.modal = null;
     await save();
+    scheduleCloudCatchupSync('save-ex');
     return;
   }
   if (action === 'new-split') {
@@ -8349,6 +9892,7 @@ document.addEventListener('click', async (e) => {
       haptic([12, 20]);
       toast('Split deleted');
       await save();
+      scheduleCloudCatchupSync('del-split');
     });
     return;
   }
@@ -8389,6 +9933,7 @@ document.addEventListener('click', async (e) => {
     ui.draftSplit = null;
     ui.modal = null;
     await save();
+    scheduleCloudCatchupSync('save-split');
     return;
   }
   if (action === 'close-modal') {
@@ -8581,6 +10126,8 @@ document.addEventListener('click', async (e) => {
     toast(`Deleted session (${dt})`);
     await save();
     triggerSquadAutoSync('history-delete');
+    markCloudArchiveDriftForDate(dt);
+    scheduleCloudCatchupSync('history-delete', dt);
     return;
   }
   if (action === 'dm-bp-move') {
@@ -8628,6 +10175,7 @@ document.addEventListener('click', async (e) => {
     haptic(8);
     detailPrefs.weeklyGoal = Math.min(7, Math.max(1, Number(btn.dataset.goal) || 1));
     saveDetailPrefs();
+    scheduleCloudCatchupSync('weekly-goal');
     render();
     return;
   }
@@ -8728,6 +10276,7 @@ document.addEventListener('click', async (e) => {
       }
       detailPrefs.muscleTargets[m] = cur;
       saveDetailPrefs();
+      scheduleCloudCatchupSync('muscle-target');
       render();
     }
     return;
@@ -8958,6 +10507,7 @@ document.addEventListener('click', async (e) => {
     else state.bodyLogs.push(entry);
     toast(prev ? 'Body log updated' : 'Body log saved');
     await save();
+    markCloudArchiveDriftForDate(d);
     return;
   }
   if (action === 'del-body-log') {
@@ -8968,6 +10518,7 @@ document.addEventListener('click', async (e) => {
       motion.openSwipe = null;
       haptic(10);
       await save();
+      markCloudArchiveDriftForDate(targetDate);
     });
     return;
   }
@@ -8976,6 +10527,7 @@ document.addEventListener('click', async (e) => {
     motion.squashAction = `[data-action="set-unit"][data-unit="${btn.dataset.unit}"]`;
     state.unit = btn.dataset.unit;
     await save();
+    scheduleCloudCatchupSync('unit');
     return;
   }
   if (action === 'toggle-autobackup') {
@@ -9149,64 +10701,147 @@ document.addEventListener('click', async (e) => {
     $('#file-csv-import').click();
     return;
   }
-  if (action === 'cloud-push') {
-    const url = ($('#cloud-url')?.value || state.cloudSync?.url || '').trim();
-    if (!url) return toast('Enter a Cloud Sync URL first');
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Invalid');
-    } catch {
-      return toast('Enter a valid http(s) URL');
-    }
-    state.cloudSync = { url };
-    await runWithBtnProgress(btn, async () => {
-      try {
-        const res = await fetch(url, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(state)
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        state.lastBackup = Date.now();
-        await DB.set(state);
-        const lbEl = document.querySelector('[data-action="export-json"]')?.closest('.card')?.querySelector('.muted');
-        if (lbEl) lbEl.textContent = `Last backup: ${new Date(state.lastBackup).toDateString()}`;
-        toast('Synced to cloud');
-        return true;
-      } catch (err) {
-        toast(`Cloud push failed: ${err.message}`);
-        return false;
-      }
-    }, 'Synced');
+  if (action === 'cb-backup-now') {
+    haptic(8);
+    await runManualCloudBackup();
     return;
   }
-  if (action === 'cloud-pull') {
-    const url = ($('#cloud-url')?.value || state.cloudSync?.url || '').trim();
-    if (!url) return toast('Enter a Cloud Sync URL first');
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Invalid');
-    } catch {
-      return toast('Enter a valid http(s) URL');
+  if (action === 'cb-toggle-theme') {
+    haptic(6);
+    cloudBackupPrefs.includeTheme = !cloudBackupPrefs.includeTheme;
+    saveCloudBackupPrefs();
+    render();
+    return;
+  }
+  if (action === 'cb-rewrite-archive') {
+    haptic(8);
+    await rewriteCloudArchive(btn.dataset.period);
+    return;
+  }
+  if (action === 'cb-trigger-mode') {
+    haptic(6);
+    const nextMode = btn.dataset.mode;
+    if (VALID_TRIGGER_MODES.has(nextMode)) {
+      cloudBackupPrefs.triggerMode = nextMode;
+      saveCloudBackupPrefs();
+      render();
     }
-    state.cloudSync = { url };
-    await runWithBtnProgress(btn, async () => {
-      try {
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (!isValidBackup(data)) throw new Error('Invalid backup data');
-        if (!confirm('Pulling from cloud will replace your current local data. Continue?')) return false;
-        state = migrateState(data);
-        state.cloudSync = { url };
-        toast('Pulled from cloud');
-        await save();
-        return true;
-      } catch (err) {
-        toast(`Cloud pull failed: ${err.message}`);
-        return false;
-      }
-    }, 'Pulled');
+    return;
+  }
+  if (action === 'cb-check-cloud') {
+    haptic(8);
+    if (squadAuth.user?.uid) {
+      await runEmptyDataWipeGuardCheck(squadAuth.user.uid, true);
+    }
+    return;
+  }
+  if (action === 'cb-wipe-restore') {
+    haptic(10);
+    await restoreFullHistoryFromCloud(false);
+    return;
+  }
+  if (action === 'cb-restore-full') {
+    haptic(10);
+    await restoreFullHistoryFromCloud(true);
+    return;
+  }
+  if (action === 'cb-toggle-auto') {
+    haptic(6);
+    cloudBackupPrefs.autoEnabled = !cloudBackupPrefs.autoEnabled;
+    saveCloudBackupPrefs();
+    render();
+    return;
+  }
+  if (action === 'cb-open-snapshot') {
+    haptic(6);
+    const kind = btn.dataset.kind === 'archive' ? 'archive' : 'slot';
+    const id = btn.dataset.id;
+    if (!id) return;
+    recordModalOrigin(btn);
+    openDetailModal({ type: 'cloud-snapshot', kind, id, restoreConfig: kind === 'slot', confirmMode: null, busy: false, error: '' });
+    return;
+  }
+  if (action === 'cb-snap-toggle-cfg') {
+    haptic(6);
+    if (ui.detail?.type === 'cloud-snapshot') {
+      ui.detail.restoreConfig = !ui.detail.restoreConfig;
+      render();
+    }
+    return;
+  }
+  if (action === 'cb-snap-download') {
+    haptic(8);
+    if (ui.detail?.type === 'cloud-snapshot') {
+      await downloadCloudSnapshotJson(ui.detail.kind, ui.detail.id);
+    }
+    return;
+  }
+  if (action === 'cb-snap-restore-ask') {
+    haptic(6);
+    if (ui.detail?.type === 'cloud-snapshot') {
+      ui.detail.confirmMode = 'restore';
+      ui.detail.error = '';
+      render();
+    }
+    return;
+  }
+  if (action === 'cb-snap-delete-ask') {
+    haptic(6);
+    if (ui.detail?.type === 'cloud-snapshot') {
+      ui.detail.confirmMode = 'delete';
+      ui.detail.error = '';
+      render();
+    }
+    return;
+  }
+  if (action === 'cb-snap-cancel') {
+    haptic(6);
+    if (ui.detail?.type === 'cloud-snapshot') {
+      ui.detail.confirmMode = null;
+      ui.detail.error = '';
+      render();
+    }
+    return;
+  }
+  if (action === 'cb-snap-restore-confirm') {
+    haptic(10);
+    if (ui.detail?.type === 'cloud-snapshot') {
+      await restoreCloudSnapshot(ui.detail.kind, ui.detail.id, Boolean(ui.detail.restoreConfig));
+    }
+    return;
+  }
+  if (action === 'cb-snap-delete-confirm') {
+    haptic(10);
+    if (ui.detail?.type === 'cloud-snapshot') {
+      await deleteCloudSnapshot(ui.detail.kind, ui.detail.id);
+    }
+    return;
+  }
+  if (action === 'cb-wipe-start-fresh') {
+    haptic(6);
+    if (ui.detail?.type === 'cloud-wipe-guard') {
+      ui.detail.confirmFresh = true;
+      render();
+    }
+    return;
+  }
+  if (action === 'cb-wipe-cancel-fresh') {
+    haptic(6);
+    if (ui.detail?.type === 'cloud-wipe-guard') {
+      ui.detail.confirmFresh = false;
+      render();
+    }
+    return;
+  }
+  if (action === 'cb-wipe-confirm-fresh') {
+    haptic(10);
+    confirmStartFreshWithoutRestore();
+    return;
+  }
+  if (action === 'cb-go-squad') {
+    haptic(6);
+    switchTab('squad', true);
+    return;
   }
 });
 
@@ -9387,6 +11022,7 @@ document.addEventListener('change', async (e) => {
   } else if (ch === 'rest-seconds') {
     state.restSeconds = Number(e.target.value) || 90;
     await save();
+    scheduleCloudCatchupSync('rest-seconds');
   } else if (ch === 'ex-lib-muscle') {
     ui.exLibMuscle = e.target.value;
     const box = $('#ex-lib-list');
@@ -9472,6 +11108,7 @@ document.addEventListener('input', async (e) => {
     if (titleEl) titleEl.textContent = getEffectiveSessionTitle(dt);
     await DB.set(state);
     scheduleAutoBackup();
+    markCloudArchiveDriftForDate(dt);
     return;
   }
   if (e.target.id === 'hero-notes-input') {
@@ -9508,6 +11145,7 @@ document.addEventListener('input', async (e) => {
       if (st) st.textContent = unitLabel();
       await DB.set(state);
       scheduleAutoBackup();
+      markCloudArchiveDriftForDate(dt);
       return;
     }
     const num = Number(rawStr);
@@ -9522,6 +11160,7 @@ document.addEventListener('input', async (e) => {
     if (st) st.textContent = 'Saved ✓';
     await DB.set(state);
     scheduleAutoBackup();
+    markCloudArchiveDriftForDate(dt);
     return;
   }
   if (e.target.id === 'hero-new-split-name' && ui.detail) {
@@ -10285,6 +11924,7 @@ function setupFluidInteractions() {
     setupAndroidBackButton();
     setupFluidInteractions();
     initSquadAuth();
+    initCloudBackupLifecycle();
     await syncWakeLock();
     render();
   } catch (err) {

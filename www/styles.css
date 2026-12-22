@@ -5411,6 +5411,11 @@ button.dm-list-row:active {
   animation: none;
 }
 
+.squad-live-pill.is-connecting {
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--warning);
+}
+
 @keyframes squadPulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.82); }
@@ -5889,6 +5894,187 @@ button.dm-list-row:active {
   font-size: 14px;
   font-weight: 700;
   border-radius: 10px;
+}
+
+/* Cloud Backup Settings Card */
+.cb-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.cb-toggle-title {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.cb-archives-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cb-archives-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.cb-archive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--surface-elevated);
+}
+
+.cb-archive-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cb-archive-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cb-archive-period {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.cb-archive-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.cb-archive-badge.is-synced {
+  color: var(--ok, #10b981);
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.cb-archive-badge.is-drift {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.cb-trigger-section {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  margin-bottom: 10px;
+}
+
+.cb-wipe-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(245, 158, 11, 0.14);
+  margin-bottom: 10px;
+}
+
+.cb-wipe-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cb-wipe-stat {
+  background: var(--surface-elevated);
+  border-radius: 12px;
+  padding: 10px 8px;
+  text-align: center;
+}
+
+.cb-wipe-stat-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.cb-wipe-stat-val {
+  font-size: 15px;
+  font-weight: 800;
+  margin-top: 3px;
+}
+
+.cb-modal-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.cb-modal-actions > button {
+  flex: 1;
+}
+
+.cb-modal-actions.is-stacked {
+  flex-direction: column;
+}
+
+.cb-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.cb-archive-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cb-archive-row-wrap > .cb-archive-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.cb-archive-row.is-tappable {
+  width: 100%;
+  border: 0;
+  text-align: left;
+  color: inherit;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.cb-archive-row.is-tappable:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.cb-archive-row.is-empty {
+  opacity: 0.6;
+}
+
+.cb-snap-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 
 
