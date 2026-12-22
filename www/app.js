@@ -2891,6 +2891,9 @@ const squadAuth = {
   membersLoaded: false,
   membersFromCache: false,
   membersError: '',
+  membersErrorCode: '',
+  membersProbeTimer: null,
+  membersProbeInFlight: false,
   rankMetric: 'volume', // 'volume' | 'streak' | 'prs'
   selectedPREx: ''
 };
@@ -3443,7 +3446,74 @@ function refreshSquadPanelOnly() {
   }
 }
 
+function clearSquadProbeTimer() {
+  if (squadAuth.membersProbeTimer) {
+    clearTimeout(squadAuth.membersProbeTimer);
+    squadAuth.membersProbeTimer = null;
+  }
+}
+
+function refreshSquadLivePillDOM() {
+  const connState = getSquadConnState();
+  const connLabel = connState === 'live' ? 'Live' : connState === 'connecting' ? 'Connecting' : 'Offline';
+  const connCls = connState === 'live' ? '' : connState === 'connecting' ? 'is-connecting' : 'is-offline';
+  document.querySelectorAll('#squad-root .squad-live-pill').forEach((el) => {
+    el.classList.remove('is-offline', 'is-connecting');
+    if (connCls) el.classList.add(connCls);
+    el.innerHTML = `<span class="squad-live-dot" aria-hidden="true"></span>${connLabel}`;
+  });
+}
+
+function scheduleSquadServerProbe(code) {
+  clearSquadProbeTimer();
+  const fb = getSquadFirebase();
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (!fb || !fb.ready || !fb.fetchGroupMembersFromServer || !isOnline || !code) return;
+  squadAuth.membersProbeTimer = setTimeout(async () => {
+    squadAuth.membersProbeTimer = null;
+    if (!isSquadScreenActive() || squadAuth.groupCode !== code || !squadAuth.user) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (getSquadConnState() !== 'connecting' || squadAuth.membersProbeInFlight) return;
+
+    squadAuth.membersProbeInFlight = true;
+    try {
+      const members = await fb.fetchGroupMembersFromServer(code);
+      if (squadAuth.groupCode !== code || !squadAuth.user) return;
+      squadAuth.members = members;
+      squadAuth.membersLoaded = true;
+      squadAuth.membersFromCache = false;
+      squadAuth.membersError = '';
+      squadAuth.membersErrorCode = '';
+      const me = members.find((m) => m.uid === squadAuth.user?.uid);
+      if (me?.updatedAt > squadAuth.lastSyncedAt) {
+        squadAuth.lastSyncedAt = me.updatedAt;
+        saveSquadCache();
+      }
+      refreshSquadLivePillDOM();
+      if (ui.modal === 'detail' && (ui.detail?.type === 'squad-friend' || ui.detail?.type === 'squad-settings')) {
+        const activeInSettings = document.activeElement?.closest?.('#squad-profile-form');
+        if (!activeInSettings) render();
+      } else if (ui.tab === 'squad') {
+        const activeInInput = document.activeElement?.closest?.('#squad-create-form, #squad-join-form, #squad-profile-input, #squad-pr-ex-select');
+        if (!activeInInput) refreshSquadPanelOnly();
+      }
+    } catch (err) {
+      if (squadAuth.groupCode !== code || !squadAuth.user) return;
+      console.error('Squad server probe error:', err?.code, err?.message);
+      squadAuth.membersErrorCode = String(err?.code || err?.message || 'probe-failed').slice(0, 48);
+      squadAuth.membersError = fb.mapFirestoreError ? fb.mapFirestoreError(err) : 'Live updates paused.';
+      squadAuth.membersFromCache = true;
+      refreshSquadLivePillDOM();
+      if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') render();
+      else if (ui.tab === 'squad') refreshSquadPanelOnly();
+    } finally {
+      squadAuth.membersProbeInFlight = false;
+    }
+  }, 5000);
+}
+
 function stopSquadMembersListener(clearMembers = true) {
+  clearSquadProbeTimer();
   if (squadAuth.membersUnsub) {
     try { squadAuth.membersUnsub(); } catch { /* ignore */ }
     squadAuth.membersUnsub = null;
@@ -3455,6 +3525,7 @@ function stopSquadMembersListener(clearMembers = true) {
     squadAuth.membersLoaded = false;
     squadAuth.membersFromCache = false;
     squadAuth.membersError = '';
+    squadAuth.membersErrorCode = '';
   }
 }
 
@@ -3462,7 +3533,12 @@ function ensureSquadMembersListener(code) {
   const fb = getSquadFirebase();
   if (!fb || !fb.ready || !fb.subscribeGroupMembers || !squadAuth.user || !code) return;
   if (!isSquadScreenActive()) return;
-  if (squadAuth.membersUnsub && squadAuth.membersForCode === code) return;
+  if (squadAuth.membersUnsub && squadAuth.membersForCode === code) {
+    if (getSquadConnState() === 'connecting' && !squadAuth.membersProbeTimer) {
+      scheduleSquadServerProbe(code);
+    }
+    return;
+  }
   const switchingGroup = squadAuth.membersCacheCode !== code;
   stopSquadMembersListener(switchingGroup);
   squadAuth.membersForCode = code;
@@ -3476,6 +3552,12 @@ function ensureSquadMembersListener(code) {
         squadAuth.membersLoaded = true;
         squadAuth.membersFromCache = Boolean(fromCache);
         squadAuth.membersError = '';
+        squadAuth.membersErrorCode = '';
+        if (!fromCache) {
+          clearSquadProbeTimer();
+        } else {
+          scheduleSquadServerProbe(code);
+        }
         const me = members.find((m) => m.uid === squadAuth.user?.uid);
         if (me?.updatedAt > squadAuth.lastSyncedAt) {
           squadAuth.lastSyncedAt = me.updatedAt;
@@ -3491,14 +3573,23 @@ function ensureSquadMembersListener(code) {
       },
       (err) => {
         if (squadAuth.groupCode !== code) return;
+        clearSquadProbeTimer();
+        console.error('Squad listener error:', err?.code, err?.message);
+        squadAuth.membersErrorCode = String(err?.code || err?.message || 'listener-error').slice(0, 48);
         squadAuth.membersError = fb.mapFirestoreError ? fb.mapFirestoreError(err) : 'Live updates paused.';
         squadAuth.membersFromCache = true;
-        if (ui.tab === 'squad') refreshSquadPanelOnly();
+        refreshSquadLivePillDOM();
+        if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') render();
+        else if (ui.tab === 'squad') refreshSquadPanelOnly();
       }
     );
+    scheduleSquadServerProbe(code);
   } catch (err) {
+    clearSquadProbeTimer();
+    squadAuth.membersErrorCode = String(err?.code || err?.message || 'subscribe-failed').slice(0, 48);
     squadAuth.membersError = fb.mapFirestoreError ? fb.mapFirestoreError(err) : 'Live updates unavailable.';
     squadAuth.membersFromCache = true;
+    refreshSquadLivePillDOM();
   }
 }
 
@@ -3688,15 +3779,13 @@ function initSquadAuth() {
         : (isOnline ? 'Online' : 'Offline');
       el.innerHTML = `<span class="squad-status-dot" aria-hidden="true"></span>${label}`;
     });
-    const connState = getSquadConnState();
-    const connLabel = connState === 'live' ? 'Live' : connState === 'connecting' ? 'Connecting' : 'Offline';
-    const connCls = connState === 'live' ? '' : connState === 'connecting' ? 'is-connecting' : 'is-offline';
-    document.querySelectorAll('#squad-root .squad-live-pill').forEach((el) => {
-      el.classList.remove('is-offline', 'is-connecting');
-      if (connCls) el.classList.add(connCls);
-      el.innerHTML = `<span class="squad-live-dot" aria-hidden="true"></span>${connLabel}`;
-    });
+    refreshSquadLivePillDOM();
     refreshSquadOfflineNoteDOM();
+    if (isOnline && squadAuth.membersError && squadAuth.user && squadAuth.groupCode && isSquadScreenActive()) {
+      squadAuth.membersError = '';
+      squadAuth.membersErrorCode = '';
+      stopSquadMembersListener(false);
+    }
     if (isOnline && squadAuth.pendingSync && squadAuth.user && squadAuth.groupCode) {
       clearTimeout(squadAuth.reconnectTimer);
       squadAuth.reconnectTimer = setTimeout(() => {
@@ -3707,7 +3796,13 @@ function initSquadAuth() {
     if (isOnline && squadAuth.user && squadAuth.pointerError && !squadAuth.pointerLoading) {
       loadSquadPointer(squadAuth.user, true);
     }
-    if (isOnline) syncSquadListenerLifecycle();
+    if (isOnline) {
+      syncSquadListenerLifecycle();
+      if (isSquadScreenActive() && getSquadConnState() === 'connecting' && squadAuth.groupCode) {
+        scheduleSquadServerProbe(squadAuth.groupCode);
+      }
+      refreshSquadLivePillDOM();
+    }
   };
   window.addEventListener('online', syncOnlineBadges);
   window.addEventListener('offline', syncOnlineBadges);
@@ -3716,7 +3811,15 @@ function initSquadAuth() {
       flushHistoryEditSyncIfChanged();
       stopSquadMembersListener(false);
     } else {
+      if (navigator.onLine !== false && squadAuth.membersError && squadAuth.groupCode) {
+        squadAuth.membersError = '';
+        squadAuth.membersErrorCode = '';
+      }
       syncSquadListenerLifecycle();
+      if (navigator.onLine !== false && isSquadScreenActive() && getSquadConnState() === 'connecting' && squadAuth.groupCode) {
+        scheduleSquadServerProbe(squadAuth.groupCode);
+      }
+      refreshSquadLivePillDOM();
       if (navigator.onLine !== false && squadAuth.pendingSync && squadAuth.user && squadAuth.groupCode) {
         triggerSquadAutoSync('resume');
       }
@@ -4083,6 +4186,7 @@ function renderSquadSettingsSheet() {
       </div>
     ` : ''}
 
+    ${squadAuth.membersErrorCode ? `<div class="squad-alert is-error" role="alert" style="margin-bottom:10px">Live status error: <span class="num">${esc(squadAuth.membersErrorCode)}</span></div>` : ''}
     ${squadAuth.settingsError ? `<div class="squad-alert is-error" role="alert" style="margin-bottom:10px">${esc(squadAuth.settingsError)}</div>` : ''}
     ${squadAuth.settingsNotice ? `<div class="squad-alert is-notice" role="status" style="margin-bottom:10px">${esc(squadAuth.settingsNotice)}</div>` : ''}
 

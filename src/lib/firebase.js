@@ -15,6 +15,7 @@ import {
   getFirestore,
   doc,
   getDoc,
+  getDocsFromServer,
   setDoc,
   deleteDoc,
   collection,
@@ -548,6 +549,41 @@ export async function updateUserSquadProfile(profile = {}, rawGroupCode = null, 
   return { userPointer: userDoc, member: memberDoc };
 }
 
+function mapMemberDocsFromSnapshot(snap) {
+  const members = [];
+  snap.forEach((docSnap) => {
+    const d = docSnap.data() || {};
+    const docUid = String(d.uid || docSnap.id || "");
+    if (!docUid) return;
+    members.push({
+      uid: docUid,
+      displayName: normalizeDisplayName(d.displayName, docUid),
+      avatarColor: normalizeAvatarColor(d.avatarColor, docUid),
+      weeklyVolume: Math.round(toFiniteNonNeg(d.weeklyVolume) * 10) / 10,
+      weeklySets: Math.round(toFiniteNonNeg(d.weeklySets)),
+      weeklyWorkouts: Math.round(toFiniteNonNeg(d.weeklyWorkouts)),
+      currentStreak: Math.round(toFiniteNonNeg(d.currentStreak)),
+      totalWorkouts: Math.round(toFiniteNonNeg(d.totalWorkouts)),
+      topPRs: sanitizeTopPRs(d.topPRs),
+      weekKey: String(d.weekKey || "").trim().slice(0, 12),
+      lastWorkoutAt: Math.trunc(toFiniteNonNeg(d.lastWorkoutAt)),
+      updatedAt: Math.trunc(toFiniteNonNeg(d.updatedAt))
+    });
+  });
+  return members;
+}
+
+export async function fetchGroupMembersFromServer(rawCode) {
+  assertDbReady();
+  assertSignedInUid();
+  const code = normalizeGroupCode(rawCode);
+  if (!isValidGroupCode(code)) {
+    throw makeCodedError("squad/invalid-code", "Invalid squad invite code.");
+  }
+  const snap = await getDocsFromServer(collection(db, "groups", code, "members"));
+  return mapMemberDocsFromSnapshot(snap);
+}
+
 export function subscribeGroupMembers(rawCode, onData, onError) {
   assertDbReady();
   assertSignedInUid();
@@ -558,27 +594,9 @@ export function subscribeGroupMembers(rawCode, onData, onError) {
   const colRef = collection(db, "groups", code, "members");
   return onSnapshot(
     colRef,
+    { includeMetadataChanges: true },
     (snap) => {
-      const members = [];
-      snap.forEach((docSnap) => {
-        const d = docSnap.data() || {};
-        const docUid = String(d.uid || docSnap.id || "");
-        if (!docUid) return;
-        members.push({
-          uid: docUid,
-          displayName: normalizeDisplayName(d.displayName, docUid),
-          avatarColor: normalizeAvatarColor(d.avatarColor, docUid),
-          weeklyVolume: Math.round(toFiniteNonNeg(d.weeklyVolume) * 10) / 10,
-          weeklySets: Math.round(toFiniteNonNeg(d.weeklySets)),
-          weeklyWorkouts: Math.round(toFiniteNonNeg(d.weeklyWorkouts)),
-          currentStreak: Math.round(toFiniteNonNeg(d.currentStreak)),
-          totalWorkouts: Math.round(toFiniteNonNeg(d.totalWorkouts)),
-          topPRs: sanitizeTopPRs(d.topPRs),
-          weekKey: String(d.weekKey || "").trim().slice(0, 12),
-          lastWorkoutAt: Math.trunc(toFiniteNonNeg(d.lastWorkoutAt)),
-          updatedAt: Math.trunc(toFiniteNonNeg(d.updatedAt))
-        });
-      });
+      const members = mapMemberDocsFromSnapshot(snap);
       if (typeof onData === "function") onData(members, snap.metadata?.fromCache === true);
     },
     (err) => {
@@ -730,6 +748,7 @@ if (typeof window !== "undefined") {
     syncMemberStats,
     leaveGroup,
     updateUserSquadProfile,
-    subscribeGroupMembers
+    subscribeGroupMembers,
+    fetchGroupMembersFromServer
   };
 }
