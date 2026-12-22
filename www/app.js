@@ -241,6 +241,7 @@ let chimeCtx = null;
 
 const ui = {
   tab: 'workout',
+  settingsSub: null, // null | 'splits'
   activeDate: today(),
   splitDay: '',
   openEx: null,
@@ -975,7 +976,7 @@ const formatSetHtml = (s, kind, includeRpe = false) => {
   return `${esc(formatSetShort(s, kind))}${rpeHtml}`;
 };
 
-const TAB_ORDER = ['workout', 'history', 'splits', 'progress', 'settings'];
+const TAB_ORDER = ['workout', 'history', 'squad', 'progress', 'settings'];
 const CHECK_SVG = '<svg class="check-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg>';
 const SEARCH_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>';
 
@@ -1199,6 +1200,7 @@ function syncHeaderScrollState() {
 }
 
 function switchTab(nextTab, animate = true, needsRender = false) {
+  if (nextTab === 'splits') nextTab = 'workout';
   if (!TAB_ORDER.includes(nextTab)) return;
   if (nextTab === ui.tab && !needsRender) {
     syncTabTrack(animate, 0);
@@ -1556,6 +1558,11 @@ function setupAndroidBackButton() {
   App.addListener('backButton', () => {
     if (ui.modal) {
       closeModalSmooth();
+      return;
+    }
+    if (ui.tab === 'settings' && ui.settingsSub === 'splits') {
+      ui.settingsSub = null;
+      render(true);
       return;
     }
     if (ui.tab === 'workout' && ui.openEx) {
@@ -2509,7 +2516,10 @@ function renderExLibraryRows() {
 
 function viewSplits() {
   return `
-    <div class="row" style="margin-top:12px">
+    <div class="settings-sub-head">
+      <button type="button" class="settings-sub-back" data-action="settings-back" aria-label="Back to Settings">‹ Settings</button>
+    </div>
+    <div class="row" style="margin-top:8px">
       <h2 style="margin:0">Splits</h2>
       <button class="primary sm fixed" data-action="new-split">+ Add Split</button>
     </div>
@@ -3008,7 +3018,7 @@ async function triggerSquadAutoSync(reason = 'manual') {
     saveSquadCache();
     refreshSquadOfflineNoteDOM();
     if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') render();
-    else if (ui.tab === 'progress' && ui.progressSub === 'squad') {
+    else if (ui.tab === 'squad') {
       const activeInInput = document.activeElement?.closest?.('#squad-create-form, #squad-join-form, #squad-profile-input, #squad-pr-ex-select');
       if (!activeInInput && reason !== 'sign-in') refreshSquadPanelOnly();
     }
@@ -3039,7 +3049,7 @@ function flushHistoryEditSyncIfChanged() {
 
 function isSquadScreenActive() {
   if (typeof document !== 'undefined' && document.hidden) return false;
-  const onSquadTab = ui.tab === 'progress' && ui.progressSub === 'squad';
+  const onSquadTab = ui.tab === 'squad';
   const onSquadModal = ui.modal === 'detail' && (ui.detail?.type === 'squad-settings' || ui.detail?.type === 'squad-friend');
   return Boolean(onSquadTab || onSquadModal);
 }
@@ -3414,7 +3424,7 @@ function isSquadLive() {
 
 function refreshSquadPanelOnly() {
   const root = $('#squad-root');
-  if (root && ui.tab === 'progress' && ui.progressSub === 'squad') {
+  if (root && ui.tab === 'squad') {
     root.innerHTML = viewSquadContent();
   }
 }
@@ -3460,7 +3470,7 @@ function ensureSquadMembersListener(code) {
         if (ui.modal === 'detail' && (ui.detail?.type === 'squad-friend' || ui.detail?.type === 'squad-settings')) {
           const activeInSettings = document.activeElement?.closest?.('#squad-profile-form');
           if (!activeInSettings) render();
-        } else if (ui.tab === 'progress' && ui.progressSub === 'squad') {
+        } else if (ui.tab === 'squad') {
           const activeInInput = document.activeElement?.closest?.('#squad-create-form, #squad-join-form, #squad-profile-input, #squad-pr-ex-select');
           if (!activeInInput) refreshSquadPanelOnly();
         }
@@ -3469,7 +3479,7 @@ function ensureSquadMembersListener(code) {
         if (squadAuth.groupCode !== code) return;
         squadAuth.membersError = fb.mapFirestoreError ? fb.mapFirestoreError(err) : 'Live updates paused.';
         squadAuth.membersFromCache = true;
-        if (ui.tab === 'progress' && ui.progressSub === 'squad') refreshSquadPanelOnly();
+        if (ui.tab === 'squad') refreshSquadPanelOnly();
       }
     );
   } catch (err) {
@@ -3544,14 +3554,14 @@ async function loadSquadPointer(user, force = false) {
     squadAuth.pointerForUid = user.uid;
     squadAuth.pointerLoaded = true;
     squadAuth.pointerError = hadCache ? '' : 'Offline — connect to load or join a squad.';
-    if (ui.tab === 'progress' && ui.progressSub === 'squad') refreshSquadPanelOnly();
+    if (ui.tab === 'squad') refreshSquadPanelOnly();
     return;
   }
 
   squadAuth.pointerLoading = true;
   squadAuth.pointerError = '';
   squadAuth.pointerForUid = user.uid;
-  if (!hadCache && ui.tab === 'progress' && ui.progressSub === 'squad') {
+  if (!hadCache && ui.tab === 'squad') {
     const activeInForm = document.activeElement?.closest?.('#squad-create-form, #squad-join-form, #squad-profile-input');
     if (!activeInForm) refreshSquadPanelOnly();
   }
@@ -3609,7 +3619,7 @@ async function loadSquadPointer(user, force = false) {
       squadAuth.pointerLoading = false;
     }
     if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') render();
-    else if (ui.tab === 'progress' && ui.progressSub === 'squad') {
+    else if (ui.tab === 'squad') {
       const activeInForm = document.activeElement?.closest?.('#squad-create-form, #squad-join-form, #squad-profile-input');
       if (!activeInForm) refreshSquadPanelOnly();
     }
@@ -3644,7 +3654,7 @@ function initSquadAuth() {
     if (ui.modal === 'detail' && ui.detail?.type === 'squad-settings') {
       if (!user) closeModalSmooth();
       else render();
-    } else if (ui.tab === 'progress' && ui.progressSub === 'squad' && (!wasReady || prevUid !== nextUid)) {
+    } else if (ui.tab === 'squad' && (!wasReady || prevUid !== nextUid)) {
       const activeInForm = document.activeElement?.closest?.('#squad-auth-form');
       if (!activeInForm || prevUid !== nextUid) {
         refreshSquadPanelOnly();
@@ -3997,10 +4007,9 @@ function viewSquadContent() {
   return squadAuth.user ? viewSquadSignedIn() : viewSquadAuthCard();
 }
 
-function viewSquad(subNav) {
+function viewSquad() {
   return `
     <h2>Squad</h2>
-    ${subNav}
     <div id="squad-root">${viewSquadContent()}</div>
   `;
 }
@@ -4579,6 +4588,7 @@ async function handleSquadLeave() {
 }
 
 function viewProgress() {
+  if (ui.progressSub === 'squad') ui.progressSub = 'charts';
   const sub = ui.progressSub;
   const subNav = `
     <div class="pill-bar" data-glide-id="prog-sub" style="margin-bottom:8px">
@@ -4586,13 +4596,8 @@ function viewProgress() {
       <button class="pill ${sub === 'prs' ? 'active' : ''}" data-action="prog-sub" data-sub="prs">PR Wall</button>
       <button class="pill ${sub === 'muscle' ? 'active' : ''}" data-action="prog-sub" data-sub="muscle">Muscle Sets</button>
       <button class="pill ${sub === 'body' ? 'active' : ''}" data-action="prog-sub" data-sub="body">Body Log</button>
-      <button class="pill ${sub === 'squad' ? 'active' : ''}" data-action="prog-sub" data-sub="squad">Squad</button>
     </div>
   `;
-
-  if (sub === 'squad') {
-    return viewSquad(subNav);
-  }
 
   if (sub === 'prs') {
     return `
@@ -4728,10 +4733,22 @@ function viewProgress() {
 }
 
 function viewSettings() {
+  if (ui.settingsSub === 'splits') {
+    return `<div class="settings-view">${viewSplits()}</div>`;
+  }
   const isNative = Boolean(getCapPlugin('Filesystem'));
+  const splitCount = Array.isArray(state?.sp) ? state.sp.length : 0;
+  const exCount = Array.isArray(state?.ex) ? state.ex.length : 0;
   return `
     <div class="settings-view">
       <h2>Settings</h2>
+      <button type="button" class="card settings-nav-card" data-action="open-settings-splits">
+        <div class="settings-nav-card-meta">
+          <b>Splits &amp; Exercise Library</b>
+          <div class="muted num">${splitCount} ${splitCount === 1 ? 'split' : 'splits'} · ${exCount} ${exCount === 1 ? 'exercise' : 'exercises'}</div>
+        </div>
+        <span class="drill-hint" aria-hidden="true">›</span>
+      </button>
       <div class="card">
         <div class="row">
           <div><b>Weight Unit</b><div class="muted">Used for logging & charts</div></div>
@@ -6802,7 +6819,7 @@ function renderActiveDetailModal() {
 const NAV_ITEMS = [
   ['workout', 'Workout', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5v11M17.5 6.5v11M3 9v6M21 9v6M6.5 12h11"/></svg>'],
   ['history', 'History', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>'],
-  ['splits', 'Splits', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>'],
+  ['squad', 'Squad', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>'],
   ['progress', 'Progress', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>'],
   ['settings', 'Settings', '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>']
 ];
@@ -6815,13 +6832,15 @@ function renderNavBadge(key) {
 }
 
 function render(resetScroll = false, animateTab = false) {
+  if (!TAB_ORDER.includes(ui.tab)) ui.tab = 'workout';
+  if (ui.progressSub === 'squad') ui.progressSub = 'charts';
   document.documentElement.classList.toggle('light', state.theme === 'light');
   applyAccentTheme(state.theme);
 
   const views = {
     workout: viewWorkout,
     history: viewHistory,
-    splits: viewSplits,
+    squad: viewSquad,
     progress: viewProgress,
     settings: viewSettings
   };
@@ -8713,6 +8732,27 @@ document.addEventListener('click', async (e) => {
     }
     return;
   }
+  if (action === 'open-settings-splits') {
+    haptic(6);
+    ui.settingsSub = 'splits';
+    try {
+      if (!history.state?.ironlogSettingsSub) {
+        history.pushState({ ironlogSettingsSub: 'splits' }, '');
+      }
+    } catch { /* ignore */ }
+    render(true);
+    return;
+  }
+  if (action === 'settings-back') {
+    haptic(6);
+    if (history.state?.ironlogSettingsSub) {
+      try { history.back(); } catch { ui.settingsSub = null; render(true); }
+    } else {
+      ui.settingsSub = null;
+      render(true);
+    }
+    return;
+  }
   if (action === 'prog-sub') {
     haptic(6);
     ui.progressSub = btn.dataset.sub;
@@ -9823,10 +9863,15 @@ function setupFluidInteractions() {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
-  // 2b. Browser popstate closes open DetailModal / Summary sheet instead of leaving app
+  // 2b. Browser popstate closes open DetailModal / Summary sheet or Settings sub-page instead of leaving app
   window.addEventListener('popstate', () => {
     if (ui.modal === 'detail' || ui.modal === 'summary') {
       closeModalSmooth(true);
+      return;
+    }
+    if (ui.tab === 'settings' && ui.settingsSub === 'splits') {
+      ui.settingsSub = null;
+      render(true);
     }
   });
 

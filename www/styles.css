@@ -5851,4 +5851,44 @@ button.dm-list-row:active {
   display: none;
 }
 
+/* Settings Sub-Page Navigation (Splits & Exercise Library) */
+.settings-nav-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+}
+
+.settings-nav-card-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-nav-card-meta b {
+  font-size: 15px;
+}
+
+.settings-sub-head {
+  display: flex;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.settings-sub-back {
+  padding: 6px 10px 6px 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 700;
+  border-radius: 10px;
+}
+
 
